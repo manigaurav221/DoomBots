@@ -1,0 +1,337 @@
+"""Streamlit Flight Cockpit HUD Dashboard for ML-H1 Drone Obstacle Avoidance."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+import zipfile
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from hud import draw_cockpit_hud
+from pipeline import ObstacleAvoidancePipeline, build_results_dataframe
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+RISK_BADGE_COLORS = {
+    "Low": "#22c55e",
+    "Medium": "#eab308",
+    "High": "#f97316",
+    "Critical": "#ef4444",
+}
+
+
+def extract_images_from_zip(zip_bytes: bytes) -> list[tuple[str, bytes]]:
+    """Extract supported JPG/PNG files from an uploaded ZIP archive in deterministic order."""
+    items: list[tuple[str, bytes]] = []
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in sorted(zf.infolist(), key=lambda i: i.filename):
+            if info.is_dir():
+                continue
+            name = info.filename
+            # Skip macOS metadata entries and hidden files
+            parts = Path(name).parts
+            if any(p.startswith("__MACOSX") or p.startswith("._") for p in parts):
+                continue
+            if Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            items.append((Path(name).name, zf.read(info)))
+    return items
+
+
+def encode_image_png_bytes(img_bgr: np.ndarray) -> bytes:
+    """Encode a BGR image into PNG bytes for display/download."""
+    ok, buf = cv2.imencode(".png", img_bgr)
+    if not ok:
+        raise ValueError("Failed to encode annotated HUD image.")
+    return buf.tobytes()
+
+
+def build_annotated_zip_bytes(annotated_items: list[tuple[str, np.ndarray]]) -> bytes:
+    """Package annotated HUD images into an in-memory ZIP archive."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname, hud_bgr in annotated_items:
+            stem = Path(fname).stem
+            zf.writestr(f"{stem}_hud.png", encode_image_png_bytes(hud_bgr))
+    return buf.getvalue()
+
+
+@st.cache_resource(show_spinner="Loading perception & avoidance pipeline...")
+def load_pipeline(
+    yolo_weights: str,
+    depth_weights: str,
+    imgsz: int,
+    conf_thresh: float,
+    force_mock: bool,
+) -> ObstacleAvoidancePipeline:
+    """Cache pipeline and ONNX/PyTorch sessions across Streamlit reruns."""
+    return ObstacleAvoidancePipeline(
+        yolo_weights=yolo_weights or None,
+        depth_weights=depth_weights or None,
+        imgsz=imgsz,
+        conf_thresh=conf_thresh,
+        force_mock=force_mock,
+    )
+
+
+def _render_risk_and_command(res: dict[str, Any]) -> None:
+    """Display primary Risk, Command, Latency, and One-Line Reason cards."""
+    risk = str(res["risk"])
+    risk_color = RISK_BADGE_COLORS.get(risk, "#22c55e")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.markdown(
+            f"<div style='padding:10px 14px;border-radius:8px;border:1px solid {risk_color};"
+            f"background:rgba(15,23,42,0.7);'>"
+            f"<div style='font-size:12px;color:#94a3b8;'>COLLISION RISK</div>"
+            f"<div style='font-size:22px;font-weight:700;color:{risk_color};'>{risk.upper()}</div>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with c2:
+        st.metric("Avoidance Command", str(res["command"]))
+    with c3:
+        st.metric("Obstacles Detected", len(res["detections"]))
+    with c4:
+        st.metric("Total Latency", f"{res['timings_ms']['total']:.1f} ms")
+
+    st.info(f"**Reason:** {res['reason']}")
+
+
+def _render_grid_and_detections(res: dict[str, Any]) -> None:
+    """Display the 3x3 Free-Space Grid table and per-object detections table."""
+    col_grid, col_det = st.columns([1, 1.4])
+    with col_grid:
+        st.subheader("3×3 Free-Space Clearance (%)")
+        grid_df = pd.DataFrame(
+            np.round(res["grid_clearance"], 1),
+            index=["Top", "Mid", "Bottom"],
+            columns=["Left", "Center", "Right"],
+        )
+        st.dataframe(grid_df, use_container_width=True)
+
+    with col_det:
+        st.subheader("Detected Hazards")
+        if res["detections"]:
+            det_rows = [
+                {
+                    "Class": d["class_name"],
+                    "Confidence": round(float(d["confidence"]), 3),
+                    "Distance (m)": round(float(d.get("distance_m", 0.0)), 2),
+                    "Box [x1,y1,x2,y2]": str(d["bbox_xyxy"]),
+                }
+                for d in res["detections"]
+            ]
+            st.dataframe(pd.DataFrame(det_rows), use_container_width=True, hide_index=True)
+        else:
+            st.success("No hazards detected above confidence threshold.")
+
+
+def _render_single_image_tab(
+    pipeline: ObstacleAvoidancePipeline,
+    apply_wire_filter: bool,
+    show_grid: bool,
+) -> None:
+    uploaded = st.file_uploader(
+        "Upload a drone camera image (JPG or PNG)",
+        type=["jpg", "jpeg", "png"],
+        key="single_uploader",
+    )
+    if uploaded is None:
+        st.caption("Drag and drop a single `.jpg` or `.png` frame to inspect the Cockpit HUD.")
+        return
+
+    res = pipeline.run_image(
+        uploaded.getvalue(),
+        filename=uploaded.name,
+        apply_wire_filter=apply_wire_filter,
+    )
+    hud_bgr = draw_cockpit_hud(
+        res["image_bgr"],
+        res["detections"],
+        res,
+        latency_ms=res["timings_ms"]["total"],
+        show_grid=show_grid,
+    )
+
+    _render_risk_and_command(res)
+
+    view_tab_hud, view_tab_comp = st.tabs(["Cockpit HUD View", "Original / Wire Filter / Depth"])
+    with view_tab_hud:
+        st.image(cv2.cvtColor(hud_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
+    with view_tab_comp:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.caption("Original Frame")
+            st.image(cv2.cvtColor(res["image_bgr"], cv2.COLOR_BGR2RGB), use_container_width=True)
+        with c2:
+            st.caption("Thin-Wire Enhanced")
+            st.image(cv2.cvtColor(res["enhanced_bgr"], cv2.COLOR_BGR2RGB), use_container_width=True)
+        with c3:
+            st.caption("Monocular Depth Map")
+            depth_u8 = np.clip(res["depth_map"] * 255.0, 0, 255).astype(np.uint8)
+            depth_color = cv2.applyColorMap(depth_u8, cv2.COLORMAP_INFERNO)
+            st.image(cv2.cvtColor(depth_color, cv2.COLOR_BGR2RGB), use_container_width=True)
+
+    _render_grid_and_detections(res)
+
+    single_df = build_results_dataframe([res])
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button(
+            "Download results.csv",
+            data=single_df.to_csv(index=False).encode("utf-8"),
+            file_name="results.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with d2:
+        st.download_button(
+            "Download Annotated HUD (.png)",
+            data=encode_image_png_bytes(hud_bgr),
+            file_name=f"{Path(uploaded.name).stem}_hud.png",
+            mime="image/png",
+            use_container_width=True,
+        )
+
+
+def _render_batch_zip_tab(
+    pipeline: ObstacleAvoidancePipeline,
+    apply_wire_filter: bool,
+    show_grid: bool,
+) -> None:
+    uploaded_zip = st.file_uploader(
+        "Upload a ZIP archive of drone images (JPG / PNG)",
+        type=["zip"],
+        key="zip_uploader",
+    )
+    if uploaded_zip is None:
+        st.caption("Upload a `.zip` file containing test images to generate `results.csv` and annotated HUD outputs.")
+        return
+
+    items = extract_images_from_zip(uploaded_zip.getvalue())
+    if not items:
+        st.warning("No valid `.jpg` or `.png` images found inside the uploaded ZIP archive.")
+        return
+
+    st.write(f"Found **{len(items)}** images in `{uploaded_zip.name}`.")
+    progress_bar = st.progress(0.0, text="Starting batch inference...")
+
+    def _on_progress(done: int, total: int, fname: str) -> None:
+        progress_bar.progress(done / max(1, total), text=f"Processed {done}/{total}: {fname}")
+
+    results, results_df, stats = pipeline.run_batch(
+        items,
+        apply_wire_filter=apply_wire_filter,
+        progress_callback=_on_progress,
+    )
+    progress_bar.empty()
+
+    annotated_items = [
+        (
+            r["filename"],
+            draw_cockpit_hud(
+                r["image_bgr"],
+                r["detections"],
+                r,
+                latency_ms=r["timings_ms"]["total"],
+                show_grid=show_grid,
+            ),
+        )
+        for r in results
+    ]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Images Processed", int(stats["count"]))
+    m2.metric("Avg Latency / Image", f"{stats['avg_ms']:.1f} ms")
+    m3.metric("Throughput", f"{stats['images_per_sec']:.2f} img/s")
+    m4.metric("Critical Frames", int((results_df["risk"] == "Critical").sum()))
+
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button(
+            "Download results.csv",
+            data=results_df.to_csv(index=False).encode("utf-8"),
+            file_name="results.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with dl2:
+        st.download_button(
+            "Download Annotated HUD Images (.zip)",
+            data=build_annotated_zip_bytes(annotated_items),
+            file_name="annotated_hud_outputs.zip",
+            mime="application/zip",
+            use_container_width=True,
+        )
+
+    st.subheader("Batch Results Preview (`results.csv`)")
+    st.dataframe(results_df, use_container_width=True, hide_index=True)
+
+    st.subheader("Frame Inspector")
+    filenames = [r["filename"] for r in results]
+    selected_idx = st.selectbox(
+        "Inspect annotated frame",
+        options=range(len(filenames)),
+        format_func=lambda idx: f"{filenames[idx]} — {results[idx]['risk']} | {results[idx]['command']}",
+    )
+    sel_res = results[selected_idx]
+    _, sel_hud = annotated_items[selected_idx]
+    st.image(cv2.cvtColor(sel_hud, cv2.COLOR_BGR2RGB), use_container_width=True)
+    _render_risk_and_command(sel_res)
+    _render_grid_and_detections(sel_res)
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="DoomBots ML-H1 · Drone Cockpit HUD",
+        page_icon="🛸",
+        layout="wide",
+    )
+
+    st.title("DoomBots ML-H1 · Drone Obstacle Detection & Avoidance HUD")
+    st.caption(
+        "Sub-200ms onboard perception pipeline: Thin-Wire Filter + YOLOv11s/v8s + Depth Anything V2 + 3×3 Free-Space Planner"
+    )
+
+    with st.sidebar:
+        st.header("Pipeline Configuration")
+        yolo_weights = st.text_input("Detector Weights (.onnx / .pt)", value="models/yolo_mlh1.onnx")
+        depth_weights = st.text_input("Depth Weights (.onnx)", value="models/depth_v2_small.onnx")
+        imgsz = st.selectbox("Detector Input Size", options=[640, 960, 1024], index=0)
+        conf_thresh = st.slider("Detection Confidence", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
+        apply_wire_filter = st.checkbox("Thin-Wire Edge Filter", value=True)
+        show_grid = st.checkbox("Show 3×3 Grid Overlay", value=True)
+        force_mock = st.checkbox("Force Mock Fallback", value=False)
+
+    # Only forward weights paths that actually exist on disk so missing files don't break startup
+    resolved_yolo = yolo_weights if Path(yolo_weights).exists() else ""
+    resolved_depth = depth_weights if Path(depth_weights).exists() else ""
+    pipeline = load_pipeline(
+        yolo_weights=resolved_yolo,
+        depth_weights=resolved_depth,
+        imgsz=imgsz,
+        conf_thresh=conf_thresh,
+        force_mock=force_mock,
+    )
+
+    with st.sidebar:
+        st.divider()
+        st.subheader("Module Status")
+        for mod_name, is_mock in pipeline.using_mocks.items():
+            status_txt = "MOCK FALLBACK" if is_mock else "LIVE"
+            st.write(f"- `{mod_name}`: **{status_txt}**")
+
+    tab_single, tab_batch = st.tabs(["Single Image Inspection", "Batch ZIP Evaluation"])
+    with tab_single:
+        _render_single_image_tab(pipeline, apply_wire_filter=apply_wire_filter, show_grid=show_grid)
+    with tab_batch:
+        _render_batch_zip_tab(pipeline, apply_wire_filter=apply_wire_filter, show_grid=show_grid)
+
+
+if __name__ == "__main__":
+    main()
