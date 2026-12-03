@@ -425,22 +425,21 @@ def _draw_motion_tracks(
     safe_bottom = h - tick_h - 4
 
     for tr in motion_tracks:
-        motion_type = str(tr.get("motion_type", ""))
+        motion_type = str(tr.get("motion_type") or tr.get("motion_state", ""))
         color = (
             RISK_COLORS_BGR["Critical"]
-            if motion_type == "Approaching Fast"
-            else (RISK_COLORS_BGR["High"] if "Approaching" in motion_type or "Crossing" in motion_type else HUD_GREEN)
+            if motion_type.lower() == "approaching fast" or motion_type.lower() == "approaching"
+            else (RISK_COLORS_BGR["High"] if "crossing" in motion_type.lower() else HUD_GREEN)
         )
 
         tx1, ty1, tx2, ty2 = [int(v) for v in tr["bbox_t"]]
         cv2.rectangle(canvas, (max(0, tx1), max(0, ty1)), (min(w - 1, tx2), min(h - 1, ty2)), (180, 180, 180), 1, cv2.LINE_AA)
 
-        c0 = tuple(int(v) for v in tr["center_t"])
-        c1 = tuple(int(v) for v in tr["center_t1"])
+        bx1, by1, bx2, by2 = [int(v) for v in tr["bbox_t1"]]
+        c0 = tuple(int(v) for v in tr["center_t"]) if "center_t" in tr else ((tx1 + tx2) // 2, (ty1 + ty2) // 2)
+        c1 = tuple(int(v) for v in tr["center_t1"]) if "center_t1" in tr else ((bx1 + bx2) // 2, (by1 + by2) // 2)
         if c0 != c1:
             cv2.arrowedLine(canvas, c0, c1, color, thick, cv2.LINE_AA, tipLength=0.25)
-
-        bx1, _, _, by2 = [int(v) for v in tr["bbox_t1"]]
         area_ratio = float(tr.get("area_ratio", 1.0 + float(tr.get("area_change_pct", 0.0)) / 100.0))
         if "Approaching" in motion_type:
             tag = f"{motion_type.upper()} {area_ratio:.2f}x"
