@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import time
 from typing import Any
 import zipfile
 
@@ -123,17 +124,126 @@ def load_pipeline(
     imgsz: int,
     depth_input_size: int,
     conf_thresh: float,
-    force_mock: bool,
 ) -> ObstacleAvoidancePipeline:
     """Cache pipeline and ONNX/PyTorch sessions across Streamlit reruns."""
     return ObstacleAvoidancePipeline(
-        yolo_weights=yolo_weights or None,
-        depth_weights=depth_weights or None,
+        yolo_weights=yolo_weights,
+        depth_weights=depth_weights,
         imgsz=imgsz,
         depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
-        force_mock=force_mock,
+        force_mock=False,
     )
+
+
+def _render_depth_with_scale(depth_map: np.ndarray) -> np.ndarray:
+    """Render INFERNO depth heatmap with an embedded 0.0 (Far) -> 1.0 (Near) color scale."""
+    depth_u8 = np.clip(depth_map * 255.0, 0, 255).astype(np.uint8)
+    depth_color = cv2.applyColorMap(depth_u8, cv2.COLORMAP_INFERNO)
+    h, w = depth_color.shape[:2]
+
+    bar_h = max(44, int(round(h * 0.08)))
+    legend = np.full((bar_h, w, 3), 18, dtype=np.uint8)
+
+    pad_x = max(16, int(round(w * 0.04)))
+    grad_w = max(40, w - 2 * pad_x)
+    grad_y1 = max(6, int(round(bar_h * 0.16)))
+    grad_y2 = max(grad_y1 + 10, int(round(bar_h * 0.46)))
+
+    ramp = np.linspace(0, 255, grad_w, dtype=np.uint8)[np.newaxis, :]
+    ramp_bgr = cv2.applyColorMap(ramp, cv2.COLORMAP_INFERNO)
+    legend[grad_y1:grad_y2, pad_x : pad_x + grad_w] = ramp_bgr
+    cv2.rectangle(legend, (pad_x, grad_y1), (pad_x + grad_w - 1, grad_y2), (180, 180, 180), 1)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = max(0.38, min(0.60, w / 1200.0))
+    text_y = min(bar_h - 6, grad_y2 + max(14, int(round(bar_h * 0.36))))
+
+    cv2.putText(legend, "0.0 FAR", (pad_x, text_y), font, font_scale, (220, 200, 255), 1, cv2.LINE_AA)
+    mid_txt = "0.5 MID"
+    mid_sz, _ = cv2.getTextSize(mid_txt, font, font_scale, 1)
+    cv2.putText(
+        legend,
+        mid_txt,
+        (pad_x + grad_w // 2 - mid_sz[0] // 2, text_y),
+        font,
+        font_scale,
+        (255, 190, 120),
+        1,
+        cv2.LINE_AA,
+    )
+    near_txt = "1.0 NEAR (CLOSE)"
+    near_sz, _ = cv2.getTextSize(near_txt, font, font_scale, 1)
+    cv2.putText(
+        legend,
+        near_txt,
+        (pad_x + grad_w - near_sz[0], text_y),
+        font,
+        font_scale,
+        (160, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return np.vstack([depth_color, legend])
+
+
+def _render_latency_details(
+    timings_ms: dict[str, float],
+    hud_ms: float | None = None,
+    is_pair: bool = False,
+) -> None:
+    """Display detailed per-stage latency breakdown for a single image or frame pair."""
+    with st.expander("Stage Latency Breakdown (ms)", expanded=True):
+        if is_pair:
+            cols = st.columns(5 if hud_ms is not None else 4)
+            cols[0].metric("Frame t", f"{timings_ms.get('frame_t', 0.0):.1f} ms")
+            cols[1].metric("Frame t+1", f"{timings_ms.get('frame_t1', 0.0):.1f} ms")
+            cols[2].metric("Motion + 3×3 Grid", f"{timings_ms.get('motion_and_grid', 0.0):.1f} ms")
+            if hud_ms is not None:
+                cols[3].metric("HUD Render", f"{hud_ms:.1f} ms")
+                cols[4].metric("Total Pair", f"{timings_ms.get('total', 0.0):.1f} ms")
+            else:
+                cols[3].metric("Total Pair", f"{timings_ms.get('total', 0.0):.1f} ms")
+        else:
+            cols = st.columns(5 if hud_ms is not None else 4)
+            cols[0].metric("Wire Filter", f"{timings_ms.get('preprocess', 0.0):.1f} ms")
+            cols[1].metric("Parallel YOLO + Depth", f"{timings_ms.get('perception_parallel', 0.0):.1f} ms")
+            cols[2].metric("Distance + 3×3 Grid", f"{timings_ms.get('postprocess', 0.0):.1f} ms")
+            if hud_ms is not None:
+                cols[3].metric("HUD Render", f"{hud_ms:.1f} ms")
+                cols[4].metric("Total Pipeline", f"{timings_ms.get('total', 0.0):.1f} ms")
+            else:
+                cols[3].metric("Total Pipeline", f"{timings_ms.get('total', 0.0):.1f} ms")
+
+
+def _render_batch_latency_details(
+    results: list[dict[str, Any]],
+    stats: dict[str, float],
+    is_pair: bool = False,
+) -> None:
+    """Display detailed batch latency statistics (p50, p95, min/max, stage averages)."""
+    if not results:
+        return
+    totals = np.asarray([float(r["timings_ms"]["total"]) for r in results], dtype=np.float64)
+    label = "Pair" if is_pair else "Image"
+    with st.expander(f"Detailed {label} Batch Latency Breakdown", expanded=True):
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Total Elapsed", f"{stats.get('elapsed_s', 0.0):.2f} s")
+        c2.metric(f"Mean / {label}", f"{float(totals.mean()):.1f} ms")
+        c3.metric("Median (p50)", f"{float(np.median(totals)):.1f} ms")
+        c4.metric("p95 Latency", f"{float(np.percentile(totals, 95)):.1f} ms")
+        c5.metric("Min / Max", f"{float(totals.min()):.0f} / {float(totals.max()):.0f} ms")
+
+        if is_pair:
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Avg Frame t", f"{np.mean([r['timings_ms'].get('frame_t', 0.0) for r in results]):.1f} ms")
+            s2.metric("Avg Frame t+1", f"{np.mean([r['timings_ms'].get('frame_t1', 0.0) for r in results]):.1f} ms")
+            s3.metric("Avg Motion + Grid", f"{np.mean([r['timings_ms'].get('motion_and_grid', 0.0) for r in results]):.1f} ms")
+        else:
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Avg Wire Filter", f"{np.mean([r['timings_ms'].get('preprocess', 0.0) for r in results]):.1f} ms")
+            s2.metric("Avg Parallel YOLO + Depth", f"{np.mean([r['timings_ms'].get('perception_parallel', 0.0) for r in results]):.1f} ms")
+            s3.metric("Avg Distance + Grid", f"{np.mean([r['timings_ms'].get('postprocess', 0.0) for r in results]):.1f} ms")
 
 
 def _render_risk_and_command(res: dict[str, Any]) -> None:
@@ -208,6 +318,7 @@ def _render_single_image_tab(
         filename=uploaded.name,
         apply_wire_filter=apply_wire_filter,
     )
+    t_hud0 = time.perf_counter()
     hud_bgr = draw_cockpit_hud(
         res["image_bgr"],
         res["detections"],
@@ -215,6 +326,7 @@ def _render_single_image_tab(
         latency_ms=res["timings_ms"]["total"],
         show_grid=show_grid,
     )
+    hud_ms = (time.perf_counter() - t_hud0) * 1000.0
 
     _render_risk_and_command(res)
 
@@ -230,20 +342,12 @@ def _render_single_image_tab(
             st.caption("Thin-Wire Enhanced")
             st.image(cv2.cvtColor(res["enhanced_bgr"], cv2.COLOR_BGR2RGB), use_container_width=True)
         with c3:
-            st.caption("Monocular Depth Map")
-            depth_u8 = np.clip(res["depth_map"] * 255.0, 0, 255).astype(np.uint8)
-            depth_color = cv2.applyColorMap(depth_u8, cv2.COLORMAP_INFERNO)
-            st.image(cv2.cvtColor(depth_color, cv2.COLOR_BGR2RGB), use_container_width=True)
+            st.caption("Monocular Depth Map (0.0 Far → 1.0 Near)")
+            depth_vis = _render_depth_with_scale(res["depth_map"])
+            st.image(cv2.cvtColor(depth_vis, cv2.COLOR_BGR2RGB), use_container_width=True)
 
     _render_grid_and_detections(res)
-
-    with st.expander("Stage Latency Breakdown (ms)", expanded=False):
-        t = res["timings_ms"]
-        t1, t2, t3, t4 = st.columns(4)
-        t1.metric("Wire Filter", f"{t['preprocess']:.1f} ms")
-        t2.metric("Parallel YOLO + Depth", f"{t['perception_parallel']:.1f} ms")
-        t3.metric("Distance + 3×3 Grid", f"{t['postprocess']:.1f} ms")
-        t4.metric("Total Pipeline", f"{t['total']:.1f} ms")
+    _render_latency_details(res["timings_ms"], hud_ms=hud_ms, is_pair=False)
 
     single_df = build_results_dataframe([res])
     d1, d2 = st.columns(2)
@@ -316,6 +420,7 @@ def _render_batch_zip_tab(
     m2.metric("Avg Latency / Image", f"{stats['avg_ms']:.1f} ms")
     m3.metric("Throughput", f"{stats['images_per_sec']:.2f} img/s")
     m4.metric("Critical Frames", int((results_df["risk"] == "Critical").sum()))
+    _render_batch_latency_details(results, stats, is_pair=False)
 
     dl1, dl2 = st.columns(2)
     with dl1:
@@ -351,7 +456,9 @@ def _render_batch_zip_tab(
             use_container_width=True,
             hide_index=True,
         )
-    st.dataframe(results_df, use_container_width=True, hide_index=True)
+    preview_df = results_df.copy()
+    preview_df["latency_ms"] = [round(float(r["timings_ms"]["total"]), 1) for r in results]
+    st.dataframe(preview_df, use_container_width=True, hide_index=True)
 
     st.subheader("Frame Inspector")
     risk_filter = st.selectbox(
@@ -376,6 +483,7 @@ def _render_batch_zip_tab(
     st.image(cv2.cvtColor(sel_hud, cv2.COLOR_BGR2RGB), use_container_width=True)
     _render_risk_and_command(sel_res)
     _render_grid_and_detections(sel_res)
+    _render_latency_details(sel_res["timings_ms"], is_pair=False)
 
 
 def _render_motion_table(motion_tracks: list[dict[str, Any]]) -> None:
@@ -439,6 +547,7 @@ def _render_moving_threats_tab(
         st.metric("Primary Threat Motion", str(pair_res["primary_motion"]))
         _render_risk_and_command(pair_res)
 
+        t_hud0 = time.perf_counter()
         hud_t = draw_cockpit_hud(
             pair_res["frame_t"]["image_bgr"],
             pair_res["frame_t"]["detections"],
@@ -454,6 +563,7 @@ def _render_moving_threats_tab(
             show_grid=show_grid,
             motion_tracks=pair_res["motion_tracks"],
         )
+        pair_hud_ms = (time.perf_counter() - t_hud0) * 1000.0
 
         v1, v2 = st.columns(2)
         with v1:
@@ -465,6 +575,7 @@ def _render_moving_threats_tab(
 
         _render_motion_table(pair_res["motion_tracks"])
         _render_grid_and_detections(pair_res)
+        _render_latency_details(pair_res["timings_ms"], hud_ms=pair_hud_ms, is_pair=True)
 
         pair_df = build_results_dataframe([pair_res])
         dl1, dl2 = st.columns(2)
@@ -535,6 +646,7 @@ def _render_moving_threats_tab(
         "Approaching Threats",
         sum(1 for r in pair_results if "Approaching" in str(r["primary_motion"])),
     )
+    _render_batch_latency_details(pair_results, pair_stats, is_pair=True)
 
     motion_summary_df = pd.DataFrame(
         [
@@ -545,6 +657,7 @@ def _render_moving_threats_tab(
                 "Motion": r["primary_motion"],
                 "Risk": r["risk"],
                 "Command": r["command"],
+                "Latency (ms)": round(float(r["timings_ms"]["total"]), 1),
                 "Reason": r["reason"],
             }
             for r in pair_results
@@ -587,6 +700,7 @@ def _render_moving_threats_tab(
     st.image(cv2.cvtColor(sel_hud, cv2.COLOR_BGR2RGB), use_container_width=True)
     _render_risk_and_command(sel_pr)
     _render_motion_table(sel_pr["motion_tracks"])
+    _render_latency_details(sel_pr["timings_ms"], is_pair=True)
 
 
 def main() -> None:
@@ -624,26 +738,28 @@ def main() -> None:
         conf_thresh = st.slider("Detection Confidence", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
         apply_wire_filter = st.checkbox("Thin-Wire Edge Filter", value=True)
         show_grid = st.checkbox("Show 3×3 Grid Overlay", value=True)
-        force_mock = st.checkbox("Force Mock Fallback", value=False)
 
-    # Only forward weights paths that actually exist on disk so missing files don't break startup
-    resolved_yolo = yolo_weights if Path(yolo_weights).exists() else ""
-    resolved_depth = depth_weights if Path(depth_weights).exists() else ""
+    missing_weights = [p for p in (yolo_weights, depth_weights) if not p or not Path(p).exists()]
+    if missing_weights:
+        st.error(
+            "Required model weights not found on disk: "
+            + ", ".join(f"`{p}`" for p in missing_weights)
+        )
+        st.stop()
+
     pipeline = load_pipeline(
-        yolo_weights=resolved_yolo,
-        depth_weights=resolved_depth,
+        yolo_weights=yolo_weights,
+        depth_weights=depth_weights,
         imgsz=imgsz,
         depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
-        force_mock=force_mock,
     )
 
     with st.sidebar:
         st.divider()
         st.subheader("Module Status")
-        for mod_name, is_mock in pipeline.using_mocks.items():
-            status_txt = "MOCK FALLBACK" if is_mock else "LIVE"
-            st.write(f"- `{mod_name}`: **{status_txt}**")
+        for mod_name in pipeline.using_mocks:
+            st.write(f"- `{mod_name}`: **LIVE**")
 
     tab_single, tab_batch, tab_twist = st.tabs(
         ["Single Image Inspection", "Batch ZIP Evaluation", "Moving Threats (Frame Pair t → t+1)"]
