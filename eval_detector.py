@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from detect import CLASS_NAMES, ObstacleDetector
+from detect import CLASS_NAMES, ObstacleDetector, match_and_estimate_motion
 from preprocess import enhance_thin_wires
 
 REQUIRED_KEYS = {"class_id", "class_name", "confidence", "bbox_xyxy", "bbox_norm"}
@@ -47,6 +47,17 @@ def parse_args() -> argparse.Namespace:
         "--skip-map",
         action="store_true",
         help="Skip Ultralytics val() mAP computation (run latency + schema check only)",
+    )
+    parser.add_argument(
+        "--twist-dir",
+        type=str,
+        default=None,
+        help="Optional directory with sample_pair_*_t.jpg / _t1.jpg pairs to verify Moving Threats",
+    )
+    parser.add_argument(
+        "--twist-only",
+        action="store_true",
+        help="Run only Moving Threats pair verification (skip val latency and mAP)",
     )
     return parser.parse_args()
 
@@ -129,6 +140,41 @@ def evaluate_map(weights_path: Path, data_yaml: Path, imgsz: int) -> None:
         print(f"  {idx} ({name:11s}): {ap50:.4f}")
 
 
+def verify_twist_pairs(detector: ObstacleDetector, twist_dir: Path, enhance: bool) -> None:
+    """Verify Moving Threats frame-pair matching and evasive direction on sample pairs."""
+    t_files = sorted(twist_dir.glob("*_t.jpg"))
+    if not t_files:
+        raise FileNotFoundError(f"No *_t.jpg pairs found in {twist_dir}")
+
+    print("\n=== Moving Threats Frame-Pair Verification ===")
+    for t_path in t_files:
+        stem = t_path.name[:-6]
+        t1_path = twist_dir / f"{stem}_t1.jpg"
+        if not t1_path.exists():
+            continue
+
+        img_t = cv2.imread(str(t_path))
+        img_t1 = cv2.imread(str(t1_path))
+        if img_t is None or img_t1 is None:
+            raise ValueError(f"Failed to load pair: {t_path.name}, {t1_path.name}")
+
+        inp_t = enhance_thin_wires(img_t) if enhance else img_t
+        inp_t1 = enhance_thin_wires(img_t1) if enhance else img_t1
+        dets_t = detector.predict(inp_t)
+        dets_t1 = detector.predict(inp_t1)
+        records = match_and_estimate_motion(dets_t, dets_t1, img_t.shape[:2])
+
+        if not records:
+            print(f"  {stem}: NO MATCHED THREATS (t={len(dets_t)}, t1={len(dets_t1)})")
+            continue
+        top = records[0]
+        print(
+            f"  {stem}: {top['class_name']} | state={top['motion_state']} "
+            f"(dir={top['crossing_dir']}) | area_ratio={top['area_ratio']:.2f}x | "
+            f"dx={top['dx_px']:+.1f}px | evasive={top['evasive_side']}"
+        )
+
+
 def main() -> None:
     args = parse_args()
     detector = ObstacleDetector(
@@ -136,6 +182,10 @@ def main() -> None:
         imgsz=args.imgsz,
         conf_thresh=args.conf,
     )
+    if args.twist_dir:
+        verify_twist_pairs(detector=detector, twist_dir=Path(args.twist_dir), enhance=args.enhance)
+        if args.twist_only:
+            return
     benchmark_latency(
         detector=detector,
         val_dir=Path(args.val_dir),

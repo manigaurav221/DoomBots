@@ -239,3 +239,105 @@ class ObstacleDetector:
                 )
             )
         return detections
+
+
+def _box_center_area(bbox_xyxy: Sequence[int | float]) -> tuple[float, float, float]:
+    """Return (xc, yc, area) for a [x1, y1, x2, y2] bounding box."""
+    x1, y1, x2, y2 = [float(v) for v in bbox_xyxy]
+    w = max(1.0, x2 - x1)
+    h = max(1.0, y2 - y1)
+    return x1 + w / 2.0, y1 + h / 2.0, w * h
+
+
+def match_and_estimate_motion(
+    dets_t: Sequence[dict],
+    dets_t1: Sequence[dict],
+    img_shape: tuple[int, int],
+    max_center_dist_norm: float = 0.40,
+) -> list[dict]:
+    """
+    Match detections from frame `t` to frame `t+1` and classify threat kinematics.
+
+    Returns one motion record per matched object in `dets_t1`, sorted by
+    approaching priority and area ratio.
+    """
+    img_h, img_w = int(img_shape[0]), int(img_shape[1])
+    if img_h <= 0 or img_w <= 0 or not dets_t or not dets_t1:
+        return []
+
+    diag = float(np.hypot(img_w, img_h))
+    candidates: list[tuple[float, float, int, int]] = []
+    for i_t, d_t in enumerate(dets_t):
+        xc_t, yc_t, _ = _box_center_area(d_t["bbox_xyxy"])
+        for i_t1, d_t1 in enumerate(dets_t1):
+            if d_t["class_name"] != d_t1["class_name"]:
+                continue
+            xc_t1, yc_t1, _ = _box_center_area(d_t1["bbox_xyxy"])
+            dist_norm = float(np.hypot(xc_t1 - xc_t, yc_t1 - yc_t)) / diag
+            if dist_norm <= max_center_dist_norm:
+                candidates.append((dist_norm, -float(d_t1["confidence"]), i_t, i_t1))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    used_t: set[int] = set()
+    used_t1: set[int] = set()
+    motion_records: list[dict] = []
+
+    for _, _, i_t, i_t1 in candidates:
+        if i_t in used_t or i_t1 in used_t1:
+            continue
+        used_t.add(i_t)
+        used_t1.add(i_t1)
+
+        d_t = dets_t[i_t]
+        d_t1 = dets_t1[i_t1]
+        xc_t, yc_t, area_t = _box_center_area(d_t["bbox_xyxy"])
+        xc_t1, yc_t1, area_t1 = _box_center_area(d_t1["bbox_xyxy"])
+
+        area_ratio = area_t1 / area_t
+        dx_px = xc_t1 - xc_t
+        dy_px = yc_t1 - yc_t
+        dx_norm = dx_px / img_w
+        dy_norm = dy_px / img_h
+
+        crossing_dir = "none"
+        if area_ratio >= 1.25:
+            motion_state = "approaching"
+            if dx_norm > 0.01:
+                evasive_side = "Yaw Left"
+            elif dx_norm < -0.01:
+                evasive_side = "Yaw Right"
+            else:
+                evasive_side = "Yaw Left" if xc_t1 >= img_w * 0.5 else "Yaw Right"
+        elif abs(dx_norm) >= 0.05 and area_ratio < 1.20:
+            motion_state = "crossing"
+            crossing_dir = "right" if dx_norm > 0 else "left"
+            moving_away_from_center = abs(xc_t1 - img_w * 0.5) >= abs(xc_t - img_w * 0.5)
+            if moving_away_from_center:
+                evasive_side = "Continue"
+            else:
+                evasive_side = "Yaw Left" if dx_norm > 0 else "Yaw Right"
+        else:
+            motion_state = "static"
+            evasive_side = "Continue"
+
+        motion_records.append(
+            {
+                "det_t1_index": i_t1,
+                "class_name": d_t1["class_name"],
+                "confidence": float(d_t1["confidence"]),
+                "bbox_t": list(d_t["bbox_xyxy"]),
+                "bbox_t1": list(d_t1["bbox_xyxy"]),
+                "area_ratio": round(float(area_ratio), 3),
+                "dx_px": round(float(dx_px), 2),
+                "dy_px": round(float(dy_px), 2),
+                "dx_norm": round(float(dx_norm), 4),
+                "dy_norm": round(float(dy_norm), 4),
+                "motion_state": motion_state,
+                "crossing_dir": crossing_dir,
+                "evasive_side": evasive_side,
+            }
+        )
+
+    priority = {"approaching": 0, "crossing": 1, "static": 2}
+    motion_records.sort(key=lambda r: (priority[r["motion_state"]], -r["area_ratio"]))
+    return motion_records
