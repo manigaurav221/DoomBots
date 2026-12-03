@@ -82,9 +82,13 @@ Upload a single `.jpg`/`.png` image or a `.zip` batch of images, inspect the Coc
 ---
 
 ## 6. Time Stone Twist (2:00 PM)
-- **Requirement:** `[TBD after 2:00 PM reveal]`
-- **What we built:** `[TBD]`
-- **How to use it:** `[TBD]`
+- **Requirement (*Moving Threats*):** Accept image pairs (frame $t$ and frame $t+1$) containing drones or birds, determine from bounding-box motion whether the object is approaching or crossing, and choose a sideways evasive maneuver away from its motion instead of simply braking when approaching fast.
+- **What we built:**
+  - `analyze_frame_pair()` in [`grid.py`](grid.py): Greedily matches detections between frame $t$ and $t+1$, computes center displacement (`dx`, `dy`), bounding-box area growth (`area_change_pct`), and distance drop (`dist_t - dist_t+1`) to classify threats as `Approaching Fast`, `Approaching`, `Crossing Left`, `Crossing Right`, or `Stationary / Receding`. Overrides braking with a sideways evasion (`Yaw Left` or `Yaw Right` opposite to the threat's lateral motion vector or frame side) when a moving threat is approaching fast.
+  - `run_pair()` & `run_pair_batch()` in [`pipeline.py`](pipeline.py): Processes single frame pairs and batched pair archives while outputting standard `results.csv` columns.
+  - Motion vector overlay in [`hud.py`](hud.py): Renders frame $t$ ghost boxes, $t \to t+1$ motion arrows, and box-growth tags on frame $t+1$.
+  - **Moving Threats (Frame Pair $t \to t+1$)** tab in [`app.py`](app.py): Supports uploading a single $(t, t+1)$ image pair or a ZIP of pairs (subfolders or sorted consecutive frames), displaying kinematics tables, pair HUDs, and `results.csv` export.
+- **How to use it:** Open `streamlit run app.py` (or `.\run_app.ps1`), switch to the **Moving Threats (Frame Pair t → t+1)** tab, and upload either Frame $t$ + Frame $t+1$ or a `.zip` containing pairs.
 
 ---
 
