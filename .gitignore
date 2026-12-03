@@ -1,0 +1,15 @@
+# Dataset & archives (DO NOT PUSH)
+ML-H1_obstacles.zip
+ML-H1_obstacles/
+*.zip
+data/
+
+# Python / Environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+runs/
+*.pt
+*.onnx
