@@ -27,11 +27,17 @@ def _encode_jpg_bytes(img: np.ndarray) -> bytes:
 def test_single_and_batch_pipeline() -> None:
     pipe = ObstacleAvoidancePipeline(force_mock=True)
     try:
-        # 1. Busy scene (dark frame -> mock detector emits a power_line hazard)
-        busy_img = np.full((720, 1280, 3), 90, dtype=np.uint8)
+        # 1. Busy scene (sky gradient with thin powerline cables -> CV fallback detects power_line)
+        grad = np.linspace(195, 130, 720, dtype=np.uint8)[:, None]
+        busy_img = np.repeat(np.repeat(grad, 1280, axis=1)[:, :, None], 3, axis=2)
+        cv2.line(busy_img, (40, 320), (1240, 290), (25, 25, 30), 3, cv2.LINE_AA)
+        cv2.line(busy_img, (40, 500), (1240, 460), (245, 245, 248), 2, cv2.LINE_AA)
+
         res_busy = pipe.run_image(busy_img, filename="wire_test.jpg")
 
         assert res_busy["filename"] == "wire_test.jpg"
+        assert len(res_busy["detections"]) >= 1
+        assert all(d["class_name"] == "power_line" for d in res_busy["detections"])
         assert res_busy["grid_clearance"].shape == (3, 3)
         assert np.all((res_busy["grid_clearance"] >= 0.0) & (res_busy["grid_clearance"] <= 100.0))
         assert res_busy["risk"] in VALID_RISKS

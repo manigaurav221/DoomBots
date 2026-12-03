@@ -171,12 +171,98 @@ def _draw_escape_vector(
         cv2.polylines(canvas, [pts], isClosed=False, color=HUD_GREEN, thickness=thick, lineType=cv2.LINE_AA)
 
 
+def _highlight_power_line_roi(
+    canvas: np.ndarray,
+    src_bgr: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    color: tuple[int, int, int],
+    scale: float,
+) -> None:
+    """Highlight actual thin-wire pixels inside a power_line box without HUD-grid bleed."""
+    roi_src = src_bgr[y1:y2, x1:x2]
+    if roi_src.size == 0:
+        return
+
+    rh, rw = roi_src.shape[:2]
+    gray = cv2.cvtColor(roi_src, cv2.COLOR_BGR2GRAY)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    wire_resp = cv2.max(blackhat, tophat)
+
+    thresh_val = max(16.0, float(np.percentile(wire_resp, 92)))
+    mask = (wire_resp >= thresh_val).astype(np.uint8) * 255
+
+    highlight_layer = np.zeros_like(roi_src)
+    min_len = max(26, int(0.32 * max(rw, rh)))
+    lines = cv2.HoughLinesP(
+        mask,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=24,
+        minLineLength=min_len,
+        maxLineGap=14,
+    )
+
+    drawn = False
+    glow_thick = max(3, int(4 * scale))
+    core_thick = max(1, int(1.5 * scale))
+    horizontal_box = rw >= rh
+    if lines is not None:
+        for line in lines.reshape(-1, 4):
+            lx1, ly1, lx2, ly2 = int(line[0]), int(line[1]), int(line[2]), int(line[3])
+            # Suppress short vertical pole/post edges inside horizontal/diagonal wire boxes
+            if horizontal_box and abs(ly2 - ly1) > 2.5 * max(1, abs(lx2 - lx1)):
+                continue
+            cv2.line(highlight_layer, (lx1, ly1), (lx2, ly2), color, glow_thick, cv2.LINE_AA)
+            cv2.line(highlight_layer, (lx1, ly1), (lx2, ly2), HUD_WHITE, core_thick, cv2.LINE_AA)
+            drawn = True
+
+    if not drawn:
+        dilated = cv2.dilate(mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        highlight_layer[dilated > 0] = color
+
+    roi_dst = canvas[y1:y2, x1:x2]
+    wire_pixels = np.any(highlight_layer > 0, axis=2)
+    if np.any(wire_pixels):
+        blended = cv2.addWeighted(roi_dst, 0.35, highlight_layer, 0.65, 0.0)
+        roi_dst[wire_pixels] = blended[wire_pixels]
+
+
+def _draw_corner_brackets(
+    canvas: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    color: tuple[int, int, int],
+    thick: int,
+) -> None:
+    """Draw sharp aviation corner brackets around high-priority bounding boxes."""
+    bw, bh = x2 - x1, y2 - y1
+    arm = max(8, min(22, bw // 5, bh // 3))
+    bthick = thick + 1
+    corners = [
+        ((x1, y1), (x1 + arm, y1), (x1, y1 + arm)),
+        ((x2, y1), (x2 - arm, y1), (x2, y1 + arm)),
+        ((x1, y2), (x1 + arm, y2), (x1, y2 - arm)),
+        ((x2, y2), (x2 - arm, y2), (x2, y2 - arm)),
+    ]
+    for corner, p_h, p_v in corners:
+        cv2.line(canvas, corner, p_h, color, bthick, cv2.LINE_AA)
+        cv2.line(canvas, corner, p_v, color, bthick, cv2.LINE_AA)
+
+
 def _draw_detections(
     canvas: np.ndarray,
+    src_bgr: np.ndarray,
     detections: Sequence[dict[str, Any]],
     scale: float,
 ) -> None:
-    """Draw color-coded bounding boxes and distance/risk labels."""
+    """Draw color-coded bounding boxes, wire highlights, and distance/risk labels."""
     h, w = canvas.shape[:2]
     fscale = max(0.45, 0.58 * scale)
     box_thick = max(2, int(2.5 * scale))
@@ -190,19 +276,35 @@ def _draw_detections(
             continue
 
         dist = float(det.get("distance_m", 0.0))
-        cls_label = str(det["class_name"]).replace("_", " ").upper()
+        cls_raw = str(det["class_name"]).strip().lower().replace(" ", "_")
+        cls_label = cls_raw.replace("_", " ").upper()
         box_risk = _box_risk_level(dist)
         color = RISK_COLORS_BGR[box_risk]
 
+        if cls_raw == "power_line":
+            _highlight_power_line_roi(canvas, src_bgr, x1, y1, x2, y2, color=color, scale=scale)
+
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, box_thick, cv2.LINE_AA)
+        _draw_corner_brackets(canvas, x1, y1, x2, y2, color=color, thick=box_thick)
 
         label = f"{cls_label} | {dist:.1f}m | {box_risk.upper()}"
         (tw, th), baseline = cv2.getTextSize(label, FONT, fscale, text_thick)
         pad = max(4, int(5 * scale))
         pill_w = tw + 2 * pad
+        pill_h = th + 2 * pad
 
-        pill_y2 = y1 if y1 - th - 2 * pad >= 0 else min(h - 1, y1 + th + 2 * pad)
-        pill_y1 = max(0, pill_y2 - th - 2 * pad)
+        bar_h = max(36, int(50 * scale))
+        tick_h = max(28, int(36 * scale))
+        safe_top = bar_h + 2
+        safe_bottom = h - tick_h - 2
+
+        if y1 - pill_h >= safe_top:
+            pill_y2 = y1
+            pill_y1 = y1 - pill_h
+        else:
+            pill_y1 = min(max(y1, safe_top), max(safe_top, safe_bottom - pill_h))
+            pill_y2 = min(safe_bottom, pill_y1 + pill_h)
+
         pill_x1 = max(0, min(x1, w - 1 - pill_w))
         pill_x2 = min(w - 1, pill_x1 + pill_w)
 
@@ -329,7 +431,7 @@ def draw_cockpit_hud(
     _draw_grid_overlay(canvas, grid_clearance, scale=scale, show_grid=show_grid)
     _draw_artificial_horizon(canvas, scale=scale)
     _draw_escape_vector(canvas, command=command, escape_target_cell=escape_target_cell, risk=risk, scale=scale)
-    _draw_detections(canvas, detections=detections, scale=scale)
+    _draw_detections(canvas, src_bgr=img_bgr, detections=detections, scale=scale)
     _draw_top_bar_and_ticker(
         canvas,
         risk=risk,

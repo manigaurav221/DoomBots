@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Optional, Sequence, Union
 
+import cv2
 import numpy as np
 import pandas as pd
 
@@ -53,6 +54,109 @@ except ImportError:
     _real_analyze_scene = None
 
 
+def _detect_wire_boxes_cv(img_bgr: np.ndarray, max_boxes: int = 5) -> list[tuple[int, int, int, int, float]]:
+    """
+    Fast OpenCV thin-wire span detector used as pre-merge fallback when detect.py is absent.
+    Finds dark/bright linear cables via blackhat+tophat morphology and HoughLinesP clustering.
+    """
+    h, w = img_bgr.shape[:2]
+    scale = min(1.0, 800.0 / max(w, h))
+    sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    small = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else img_bgr
+
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 4.0:
+        return []
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    wire_resp = cv2.max(blackhat, tophat)
+
+    thresh_val = max(18.0, float(np.percentile(wire_resp, 93)))
+    mask = (wire_resp >= thresh_val).astype(np.uint8) * 255
+
+    min_len = max(45, int(0.11 * sw))
+    lines = cv2.HoughLinesP(
+        mask,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=42,
+        minLineLength=min_len,
+        maxLineGap=14,
+    )
+    if lines is None:
+        return []
+
+    # Keep non-vertical wire segments; exclude thin border chrome if analyzing screenshots
+    margin_y = max(4, int(0.02 * sh))
+    segments: list[tuple[int, int, int, int, float, float]] = []
+    for raw in lines.reshape(-1, 4):
+        lx1, ly1, lx2, ly2 = int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3])
+        if (ly1 < margin_y and ly2 < margin_y) or (ly1 > sh - margin_y and ly2 > sh - margin_y):
+            continue
+        dx, dy = lx2 - lx1, ly2 - ly1
+        length = float(np.hypot(dx, dy))
+        if length < min_len:
+            continue
+        angle = float(np.degrees(np.arctan2(dy, dx)))
+        if angle > 90.0:
+            angle -= 180.0
+        elif angle <= -90.0:
+            angle += 180.0
+        # Reject near-vertical utility pole / tree trunk edges
+        if abs(angle) > 72.0:
+            continue
+        segments.append((min(lx1, lx2), min(ly1, ly2), max(lx1, lx2), max(ly1, ly2), angle, length))
+
+    if not segments:
+        return []
+
+    # Sort longest first and cluster nearby/collinear segments into enclosing boxes
+    segments.sort(key=lambda s: s[5], reverse=True)
+    clusters: list[dict[str, Any]] = []
+    merge_pad = max(16, int(0.03 * sh))
+
+    for sx1, sy1, sx2, sy2, ang, seg_len in segments:
+        placed = False
+        for cl in clusters:
+            ang_diff = abs(ang - cl["angle"])
+            if ang_diff > 90.0:
+                ang_diff = 180.0 - ang_diff
+            if ang_diff > 18.0:
+                continue
+            overlaps = (
+                sx1 <= cl["x2"] + merge_pad
+                and sx2 >= cl["x1"] - merge_pad
+                and sy1 <= cl["y2"] + merge_pad
+                and sy2 >= cl["y1"] - merge_pad
+            )
+            if overlaps:
+                cl["x1"] = min(cl["x1"], sx1)
+                cl["y1"] = min(cl["y1"], sy1)
+                cl["x2"] = max(cl["x2"], sx2)
+                cl["y2"] = max(cl["y2"], sy2)
+                cl["score"] += seg_len
+                placed = True
+                break
+        if not placed:
+            clusters.append(
+                {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "angle": ang, "score": seg_len}
+            )
+
+    pad_px = max(12, int(0.02 * h))
+    inv_scale = 1.0 / scale
+    boxes: list[tuple[int, int, int, int, float]] = []
+    for cl in sorted(clusters, key=lambda c: c["score"], reverse=True)[:max_boxes]:
+        bx1 = max(0, int(cl["x1"] * inv_scale) - pad_px)
+        by1 = max(0, int(cl["y1"] * inv_scale) - pad_px)
+        bx2 = min(w - 1, int(cl["x2"] * inv_scale) + pad_px)
+        by2 = min(h - 1, int(cl["y2"] * inv_scale) + pad_px)
+        conf = float(np.clip(0.65 + 0.28 * (cl["score"] / max(1.0, sw)), 0.65, 0.94))
+        boxes.append((bx1, by1, bx2, by2, round(conf, 4)))
+    return boxes
+
+
 class _MockObstacleDetector:
     """Contract-compliant fallback detector used before detect.py is merged."""
 
@@ -67,26 +171,28 @@ class _MockObstacleDetector:
         self.conf_thresh = conf_thresh
 
     def predict(self, img_bgr: np.ndarray) -> list[dict[str, Any]]:
-        """Generate deterministic synthetic detections from frame brightness/edges."""
+        """Detect thin wire spans via CV fallback; return [] on clear uniform frames."""
         h, w = img_bgr.shape[:2]
-        # Deterministic scenario from frame mean so test runs stay reproducible.
-        mean_luma = float(img_bgr.mean())
-        if mean_luma > 235.0:
+        if float(img_bgr.mean()) > 235.0 and float(img_bgr.std()) < 10.0:
             return []
 
-        x1, y1 = int(0.18 * w), int(0.42 * h)
-        x2, y2 = int(0.82 * w), int(0.48 * h)
-        bw, bh = (x2 - x1) / w, (y2 - y1) / h
-        xc, yc = (x1 + x2) / (2.0 * w), (y1 + y2) / (2.0 * h)
-        return [
-            {
-                "class_id": 0,
-                "class_name": CLASSES[0],
-                "confidence": 0.91,
-                "bbox_xyxy": [x1, y1, x2, y2],
-                "bbox_norm": [round(xc, 4), round(yc, 4), round(bw, 4), round(bh, 4)],
-            }
-        ]
+        wire_boxes = _detect_wire_boxes_cv(img_bgr)
+        detections: list[dict[str, Any]] = []
+        for x1, y1, x2, y2, conf in wire_boxes:
+            if conf < self.conf_thresh:
+                continue
+            bw, bh = (x2 - x1) / w, (y2 - y1) / h
+            xc, yc = (x1 + x2) / (2.0 * w), (y1 + y2) / (2.0 * h)
+            detections.append(
+                {
+                    "class_id": 0,
+                    "class_name": CLASSES[0],
+                    "confidence": conf,
+                    "bbox_xyxy": [x1, y1, x2, y2],
+                    "bbox_norm": [round(xc, 4), round(yc, 4), round(bw, 4), round(bh, 4)],
+                }
+            )
+        return detections
 
 
 class _MockDepthEstimator:
@@ -255,16 +361,29 @@ class ObstacleAvoidancePipeline:
         )
         use_real_grid = (not force_mock) and (_real_analyze_scene is not None)
 
-        self.detector = (
-            _RealObstacleDetector(weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh)
-            if use_real_det
-            else _MockObstacleDetector(weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh)
-        )
-        self.depth_estimator = (
-            _RealDepthEstimator(model_path=depth_weights)
-            if use_real_dep
-            else _MockDepthEstimator(model_path=depth_weights)
-        )
+        if use_real_det:
+            try:
+                self.detector = _RealObstacleDetector(
+                    weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
+                )
+            except (FileNotFoundError, TypeError, ValueError):
+                use_real_det = False
+                self.detector = _MockObstacleDetector(
+                    weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
+                )
+        else:
+            self.detector = _MockObstacleDetector(
+                weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
+            )
+
+        if use_real_dep:
+            try:
+                self.depth_estimator = _RealDepthEstimator(model_path=depth_weights)
+            except (FileNotFoundError, TypeError, ValueError):
+                use_real_dep = False
+                self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
+        else:
+            self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
         self._annotate_distances = (
             _real_annotate_distances if use_real_dep else _mock_annotate_distances
         )
