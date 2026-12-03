@@ -16,7 +16,8 @@ RISK_COLORS_BGR: dict[str, tuple[int, int, int]] = {
     "Critical": (60, 60, 255),
 }
 HUD_GREEN = (90, 235, 120)
-HUD_DARK_BG = (14, 24, 16)
+HUD_GOLD = (55, 175, 212)
+HUD_DARK_BG = (10, 22, 14)
 HUD_WHITE = (240, 248, 242)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -153,7 +154,7 @@ def _draw_escape_vector(
             cv2.LINE_AA,
             tipLength=0.18,
         )
-        cv2.circle(canvas, (tx, ty), max(12, int(18 * scale)), HUD_GREEN, 2, cv2.LINE_AA)
+        cv2.circle(canvas, (tx, ty), max(12, int(18 * scale)), HUD_GOLD, 2, cv2.LINE_AA)
     elif command in ("Brake", "Emergency Hover"):
         color = RISK_COLORS_BGR.get(risk, RISK_COLORS_BGR["Critical"])
         rad = max(18, int(26 * scale))
@@ -340,8 +341,8 @@ def _draw_top_bar_and_ticker(
     pad = max(8, int(12 * scale))
 
     # Top banner
-    _blend_rect(canvas, (0, 0), (w, bar_h), HUD_DARK_BG, 0.78)
-    cv2.line(canvas, (0, bar_h), (w, bar_h), HUD_GREEN, 1)
+    _blend_rect(canvas, (0, 0), (w, bar_h), HUD_DARK_BG, 0.80)
+    cv2.line(canvas, (0, bar_h), (w, bar_h), HUD_GOLD, 1)
 
     risk_color = RISK_COLORS_BGR.get(risk, HUD_GREEN)
     left_txt = f"RISK: {risk.upper()} | OBS: {num_detections}"
@@ -379,8 +380,8 @@ def _draw_top_bar_and_ticker(
     # Bottom action log ticker (preserve timestamp and Latency suffix; truncate only reason)
     tick_h = max(28, int(36 * scale))
     y_top = h - tick_h
-    _blend_rect(canvas, (0, y_top), (w, h), HUD_DARK_BG, 0.82)
-    cv2.line(canvas, (0, y_top), (w, y_top), HUD_GREEN, 1)
+    _blend_rect(canvas, (0, y_top), (w, h), HUD_DARK_BG, 0.84)
+    cv2.line(canvas, (0, y_top), (w, y_top), HUD_GOLD, 1)
 
     timestamp = datetime.now().strftime("%H:%M:%S")
     ticker_fscale = max(0.34, 0.46 * scale)
@@ -440,8 +441,14 @@ def _draw_motion_tracks(
             cv2.arrowedLine(canvas, c0, c1, color, thick, cv2.LINE_AA, tipLength=0.25)
 
         bx1, _, _, by2 = [int(v) for v in tr["bbox_t1"]]
-        area_pct = float(tr.get("area_change_pct", 0.0))
-        tag = f"{motion_type.upper()} ({area_pct:+.0f}%)"
+        area_ratio = float(tr.get("area_ratio", 1.0 + float(tr.get("area_change_pct", 0.0)) / 100.0))
+        if "Approaching" in motion_type:
+            tag = f"{motion_type.upper()} {area_ratio:.2f}x"
+        elif "Crossing" in motion_type:
+            dx_px = float(tr.get("dx_px", 0.0))
+            tag = f"{motion_type.upper()} ({dx_px:+.0f}px)"
+        else:
+            tag = f"{motion_type.upper()}"
         (tw, th), _ = cv2.getTextSize(tag, FONT, fscale, 1)
         pad = max(3, int(4 * scale))
         pill_w = tw + 2 * pad

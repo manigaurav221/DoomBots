@@ -559,9 +559,12 @@ def analyze_frame_pair(
                 "bbox_t1": [int(v) for v in d1["bbox_xyxy"]],
                 "center_t": (int(round(xc0 * w)), int(round(yc0 * h))),
                 "center_t1": (int(round(xc1 * w)), int(round(yc1 * h))),
+                "xc0": xc0,
                 "xc1": xc1,
                 "dx": round(dx, 4),
+                "dx_px": round((xc1 - xc0) * w, 1),
                 "dy": round(dy, 4),
+                "area_ratio": round(area_ratio, 2),
                 "area_change_pct": round((area_ratio - 1.0) * 100.0, 1),
                 "distance_t_m": round(dist0, 2),
                 "distance_t1_m": round(dist1, 2),
@@ -586,6 +589,7 @@ def analyze_frame_pair(
         left_clear = float(grid_clearance[1, 0])
         right_clear = float(grid_clearance[1, 2])
         dx = float(primary["dx"])
+        xc0 = float(primary["xc0"])
         xc1 = float(primary["xc1"])
 
         # Choose sideways direction away from the threat's lateral motion (or away from its frame side if head-on)
@@ -599,7 +603,7 @@ def analyze_frame_pair(
             motion_desc = f"moving left (dx={dx:+.2f})"
         else:
             # Dead-center / head-on approach: steer away from threat's side (tie-break by clearer flank)
-            if abs(xc1 - 0.50) >= 0.03:
+            if abs(xc1 - 0.50) >= 0.002:
                 go_left = xc1 >= 0.50
             else:
                 go_left = left_clear >= right_clear
@@ -611,7 +615,7 @@ def analyze_frame_pair(
                 alt_cmd, alt_cell, alt_clear = "Yaw Left", (1, 0), left_clear
             motion_desc = "head-on toward center"
 
-        if primary["motion_type"] == "Approaching Fast" or primary["motion_type"] == "Approaching":
+        if primary["motion_type"] in ("Approaching Fast", "Approaching"):
             # Always take sideways evasive action away from motion instead of simply braking
             if pref_clear >= 20.0 or pref_clear >= alt_clear - 20.0:
                 command, escape_cell = pref_cmd, pref_cell
@@ -625,22 +629,33 @@ def analyze_frame_pair(
 
             reason = (
                 f"{primary['class_name']} {primary['motion_type'].lower()} "
-                f"({primary['area_change_pct']:+.0f}% box growth, {motion_desc}) at {primary['distance_t1_m']:.1f}m; "
+                f"({primary['area_ratio']:.2f}x, {motion_desc}) at {primary['distance_t1_m']:.1f}m; "
                 f"sideways {command} away from motion."
             )
-        elif primary["distance_t1_m"] <= 60.0 or risk in ("High", "Critical"):
-            # Crossing threat at close/medium range -> steer away from its crossing path
-            if pref_clear >= 25.0:
-                command, escape_cell = pref_cmd, pref_cell
-            else:
-                command, escape_cell = alt_cmd, alt_cell
-            if risk == "Low":
-                risk = "Medium"
-            reason = (
-                f"{primary['class_name']} {primary['motion_type'].lower()} "
-                f"({motion_desc}) at {primary['distance_t1_m']:.1f}m; "
-                f"sideways {command} away from crossing path."
-            )
+        else:
+            moving_out_of_center = (abs(xc1 - 0.50) > abs(xc0 - 0.50) + 0.02) and (abs(xc1 - 0.50) > 0.12)
+            if moving_out_of_center:
+                command = "Continue"
+                escape_cell = None
+                if risk == "High":
+                    risk = "Medium"
+                reason = (
+                    f"{primary['class_name']} {primary['motion_type'].lower()} moving out of center "
+                    f"({primary['dx_px']:+.0f}px); continue heading without braking."
+                )
+            elif primary["distance_t1_m"] <= 60.0 or risk in ("High", "Critical"):
+                # Crossing threat entering/staying near center -> steer away from its crossing path
+                if pref_clear >= 25.0:
+                    command, escape_cell = pref_cmd, pref_cell
+                else:
+                    command, escape_cell = alt_cmd, alt_cell
+                if risk == "Low":
+                    risk = "Medium"
+                reason = (
+                    f"{primary['class_name']} {primary['motion_type'].lower()} "
+                    f"({motion_desc}) at {primary['distance_t1_m']:.1f}m; "
+                    f"sideways {command} away from crossing path."
+                )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return {

@@ -42,6 +42,22 @@ def extract_images_from_zip(zip_bytes: bytes) -> list[tuple[str, bytes]]:
     return items
 
 
+def _pair_sort_key(filename: str) -> tuple[str, int, str]:
+    """Ensure frame t always sorts before frame t+1 / t1 even when '+' precedes '.' in ASCII."""
+    stem = Path(filename).stem.lower()
+    if stem.endswith(("_t+1", "-t+1", " t+1", "_t1", "-t1", " t1")) or stem in ("t+1", "t1"):
+        base = stem
+        for suf in ("_t+1", "-t+1", " t+1", "_t1", "-t1", " t1"):
+            if stem.endswith(suf):
+                base = stem[: -len(suf)]
+                break
+        return (base, 1, filename)
+    if stem.endswith(("_t", "-t", " t")) or stem == "t":
+        base = stem[:-2] if len(stem) > 1 else ""
+        return (base, 0, filename)
+    return (stem, 0, filename)
+
+
 def extract_pairs_from_zip(
     zip_bytes: bytes,
 ) -> tuple[list[tuple[str, tuple[str, bytes], tuple[str, bytes]]], list[str]]:
@@ -52,7 +68,7 @@ def extract_pairs_from_zip(
     """
     entries: list[tuple[str, str, bytes]] = []
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for info in sorted(zf.infolist(), key=lambda i: i.filename):
+        for info in sorted(zf.infolist(), key=lambda i: (str(Path(i.filename).parent), _pair_sort_key(Path(i.filename).name))):
             if info.is_dir():
                 continue
             parts = Path(info.filename).parts
@@ -136,6 +152,102 @@ def load_pipeline(
     )
 
 
+def _inject_agamotto_theme() -> None:
+    """Inject Project Agamotto emerald-green and gold cockpit styling."""
+    st.markdown(
+        """
+        <style>
+        /* Deep obsidian-emerald backdrop inspired by Project Agamotto */
+        .stApp {
+            background: radial-gradient(circle at 50% 0%, #0d2b1a 0%, #040d08 62%, #020805 100%);
+            color: #eefbf3;
+        }
+        [data-testid="stSidebar"] {
+            background: linear-gradient(180deg, #07160e 0%, #040d08 100%);
+            border-right: 1px solid rgba(212, 175, 55, 0.28);
+        }
+        [data-testid="stHeader"] {
+            background: rgba(4, 13, 8, 0.72);
+            backdrop-filter: blur(8px);
+        }
+        /* Golden title accent & divider */
+        h1 {
+            background: linear-gradient(90deg, #f5d36c 0%, #d4af37 45%, #4ade80 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            letter-spacing: 0.3px;
+        }
+        h2, h3, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {
+            color: #f0cf65 !important;
+        }
+        /* Metric cards with emerald surface & subtle gold trim */
+        [data-testid="stMetric"] {
+            background: linear-gradient(145deg, rgba(10, 29, 19, 0.92), rgba(5, 16, 10, 0.96));
+            border: 1px solid rgba(212, 175, 55, 0.35);
+            border-radius: 10px;
+            padding: 12px 14px;
+            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+        }
+        [data-testid="stMetricLabel"] {
+            color: #9ed9b5 !important;
+            text-transform: uppercase;
+            font-size: 0.74rem;
+            letter-spacing: 0.05em;
+        }
+        [data-testid="stMetricValue"] {
+            color: #f5d36c !important;
+        }
+        /* Tabs with emerald & gold active highlight */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 8px;
+            border-bottom: 1px solid rgba(212, 175, 55, 0.25);
+        }
+        .stTabs [data-baseweb="tab"] {
+            background-color: rgba(8, 25, 16, 0.75);
+            border: 1px solid rgba(34, 197, 94, 0.22);
+            border-bottom: none;
+            border-radius: 8px 8px 0 0;
+            color: #b9e5ca;
+            padding: 8px 16px;
+        }
+        .stTabs [aria-selected="true"] {
+            background: linear-gradient(180deg, rgba(212, 175, 55, 0.18), rgba(16, 185, 129, 0.14)) !important;
+            border-color: #d4af37 !important;
+            color: #f5d36c !important;
+            font-weight: 600;
+        }
+        /* Download & action buttons */
+        .stDownloadButton button, .stButton button {
+            background: linear-gradient(135deg, #0f3d24 0%, #14532d 65%, #856404 100%);
+            color: #fef9e7 !important;
+            border: 1px solid rgba(212, 175, 55, 0.65);
+            border-radius: 8px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+        }
+        .stDownloadButton button:hover, .stButton button:hover {
+            border-color: #f5d36c;
+            box-shadow: 0 0 14px rgba(212, 175, 55, 0.35);
+            transform: translateY(-1px);
+        }
+        /* File uploader dropzone */
+        [data-testid="stFileUploaderDropzone"] {
+            background: rgba(8, 25, 16, 0.65);
+            border: 1px dashed rgba(212, 175, 55, 0.45);
+            border-radius: 10px;
+        }
+        /* Info / alert boxes */
+        [data-testid="stAlert"] {
+            background: rgba(9, 28, 18, 0.85);
+            border: 1px solid rgba(212, 175, 55, 0.35);
+            border-radius: 8px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def _render_risk_and_command(res: dict[str, Any]) -> None:
     """Display primary Risk, Command, Latency, and One-Line Reason cards."""
     risk = str(res["risk"])
@@ -143,10 +255,11 @@ def _render_risk_and_command(res: dict[str, Any]) -> None:
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         st.markdown(
-            f"<div style='padding:10px 14px;border-radius:8px;border:1px solid {risk_color};"
-            f"background:rgba(15,23,42,0.7);'>"
-            f"<div style='font-size:12px;color:#94a3b8;'>COLLISION RISK</div>"
-            f"<div style='font-size:22px;font-weight:700;color:{risk_color};'>{risk.upper()}</div>"
+            f"<div style='padding:12px 14px;border-radius:10px;border:1px solid {risk_color};"
+            f"background:linear-gradient(145deg, rgba(10, 29, 19, 0.92), rgba(5, 16, 10, 0.96));"
+            f"box-shadow:0 4px 18px rgba(0,0,0,0.35);'>"
+            f"<div style='font-size:12px;color:#9ed9b5;letter-spacing:0.05em;'>COLLISION RISK</div>"
+            f"<div style='font-size:24px;font-weight:700;color:{risk_color};'>{risk.upper()}</div>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -591,14 +704,23 @@ def _render_moving_threats_tab(
 
 def main() -> None:
     st.set_page_config(
-        page_title="DoomBots ML-H1 · Drone Cockpit HUD",
+        page_title="DoomBots ML-H1 · Project Agamotto Drone HUD",
         page_icon="🛸",
         layout="wide",
     )
+    _inject_agamotto_theme()
 
+    st.markdown(
+        "<div style='display:inline-block;padding:4px 12px;border-radius:999px;"
+        "border:1px solid rgba(212,175,55,0.6);background:rgba(13,43,26,0.75);"
+        "color:#f5d36c;font-size:12px;font-weight:600;letter-spacing:0.08em;'>"
+        "PROJECT AGAMOTTO · TEAM DOOMBOTS · PS CODE ML-H1"
+        "</div>",
+        unsafe_allow_html=True,
+    )
     st.title("DoomBots ML-H1 · Drone Obstacle Detection & Avoidance HUD")
     st.caption(
-        "Sub-200ms onboard perception pipeline: Thin-Wire Filter + YOLOv11s/v8s + Depth Anything V2 + 3×3 Free-Space Planner"
+        "Sub-200ms onboard perception pipeline: Thin-Wire Filter + YOLOv11s/v8s + Depth Anything V2 + 3×3 Free-Space Planner + Moving Threats"
     )
 
     default_yolo = _resolve_default_weight(
