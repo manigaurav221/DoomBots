@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 from pathlib import Path
 import time
@@ -38,6 +39,11 @@ try:
     from detect import ObstacleDetector as _RealObstacleDetector
 except ImportError:
     _RealObstacleDetector = None
+
+try:
+    from detect import match_and_estimate_motion as _real_match_motion
+except ImportError:
+    _real_match_motion = None
 
 try:
     from depth import (
@@ -577,7 +583,19 @@ class ObstacleAvoidancePipeline:
         res_t1 = self.run_image(source_t1, filename=filename_t1, apply_wire_filter=apply_wire_filter)
 
         img_shape = res_t1["image_bgr"].shape[:2]
-        if self._analyze_frame_pair is not None:
+        supports_motion_info = "motion_info" in inspect.signature(self._analyze_scene).parameters
+        if supports_motion_info and _real_match_motion is not None:
+            motion_info = _real_match_motion(res_t["detections"], res_t1["detections"], img_shape)
+            pair_scene = self._analyze_scene(
+                res_t1["detections"],
+                res_t1["depth_map"],
+                img_shape,
+                motion_info=motion_info,
+            )
+            pair_scene = dict(pair_scene)
+            pair_scene.setdefault("motion_tracks", motion_info if isinstance(motion_info, list) else [])
+            pair_scene.setdefault("primary_motion", "Detected")
+        elif self._analyze_frame_pair is not None:
             pair_scene = self._analyze_frame_pair(
                 res_t["detections"],
                 res_t1["detections"],

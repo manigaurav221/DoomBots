@@ -682,9 +682,12 @@ def analyze_frame_pair(
                 "bbox_t1": [int(v) for v in d1["bbox_xyxy"]],
                 "center_t": (int(round(xc0 * w)), int(round(yc0 * h))),
                 "center_t1": (int(round(xc1 * w)), int(round(yc1 * h))),
+                "xc0": xc0,
                 "xc1": xc1,
                 "dx": round(dx, 4),
+                "dx_px": round((xc1 - xc0) * w, 1),
                 "dy": round(dy, 4),
+                "area_ratio": round(area_ratio, 2),
                 "area_change_pct": round((area_ratio - 1.0) * 100.0, 1),
                 "distance_t_m": round(dist0, 2),
                 "distance_t1_m": round(dist1, 2),
@@ -709,6 +712,7 @@ def analyze_frame_pair(
         left_clear = float(grid_clearance[1, 0])
         right_clear = float(grid_clearance[1, 2])
         dx = float(primary["dx"])
+        xc0 = float(primary["xc0"])
         xc1 = float(primary["xc1"])
 
         # Choose sideways direction away from the threat's lateral motion (or away from its frame side if head-on)
@@ -734,7 +738,7 @@ def analyze_frame_pair(
                 alt_cmd, alt_cell, alt_clear = "Yaw Left", (1, 0), left_clear
             motion_desc = "head-on toward center"
 
-        if primary["motion_type"] == "Approaching Fast" or primary["motion_type"] == "Approaching":
+        if primary["motion_type"] in ("Approaching Fast", "Approaching"):
             # Always take sideways evasive action away from motion instead of simply braking
             if pref_clear >= 20.0 or pref_clear >= alt_clear - 20.0:
                 command, escape_cell = pref_cmd, pref_cell
@@ -748,22 +752,21 @@ def analyze_frame_pair(
 
             reason = (
                 f"{primary['class_name']} {primary['motion_type'].lower()} "
-                f"({primary['area_change_pct']:+.0f}% box growth, {motion_desc}) at {primary['distance_t1_m']:.1f}m; "
+                f"({primary['area_ratio']:.2f}x, {motion_desc}) at {primary['distance_t1_m']:.1f}m; "
                 f"sideways {command} away from motion."
             )
-        elif primary["distance_t1_m"] <= 60.0 or risk in ("High", "Critical"):
-            xc0 = xc1 - dx
-            leaving_center = abs(xc1 - 0.50) > abs(xc0 - 0.50) and (xc1 < 1.0 / 3.0 or xc1 > 2.0 / 3.0)
-            if leaving_center and float(grid_clearance[1, 1]) >= 25.0:
-                command, escape_cell = "Continue", None
+        else:
+            moving_out_of_center = (abs(xc1 - 0.50) > abs(xc0 - 0.50) + 0.02) and (abs(xc1 - 0.50) > 0.12)
+            if moving_out_of_center and float(grid_clearance[1, 1]) >= 25.0:
+                command = "Continue"
+                escape_cell = None
                 risk = "Low"
                 reason = (
-                    f"{primary['class_name']} {primary['motion_type'].lower()} "
-                    f"({motion_desc}, clearing forward path) at {primary['distance_t1_m']:.1f}m; "
-                    f"safe to Continue."
+                    f"{primary['class_name']} {primary['motion_type'].lower()} moving out of center "
+                    f"({primary['dx_px']:+.0f}px, clearing forward path); continue heading without braking."
                 )
-            else:
-                # Crossing threat entering/inside forward corridor -> steer away from its crossing path
+            elif primary["distance_t1_m"] <= 60.0 or risk in ("High", "Critical"):
+                # Crossing threat entering/staying near center -> steer away from its crossing path
                 if pref_clear >= 25.0:
                     command, escape_cell = pref_cmd, pref_cell
                 else:

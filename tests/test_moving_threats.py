@@ -76,6 +76,44 @@ def test_crossing_bird_classified_and_evaded() -> None:
     assert res["command"] == "Yaw Left"
 
 
+def test_sample_pairs_exact_from_answers_txt() -> None:
+    """Verify exact alignment with Docs/Time twist/ML-H1/answers.txt on 1024x1024."""
+    shape = (1024, 1024)
+
+    # sample_pair_1: Approaching (1.85x), xc1=516.5 >= 512 -> Yaw Left
+    s1 = analyze_frame_pair(
+        [_det("drone", [486, 479, 549, 553], 28.0)],
+        [_det("drone", [473, 467, 560, 566], 16.0)],
+        None,
+        None,
+        shape,
+    )
+    assert s1["primary_motion"] == "Approaching Fast"
+    assert s1["command"] == "Yaw Left"
+
+    # sample_pair_2: Crossing right (+170px) out of center (xc0=516 -> xc1=686) -> Continue
+    s2 = analyze_frame_pair(
+        [_det("drone", [478, 472, 554, 572], 25.0)],
+        [_det("drone", [648, 474, 724, 572], 25.0)],
+        None,
+        None,
+        shape,
+    )
+    assert s2["primary_motion"] == "Crossing Right"
+    assert s2["command"] == "Continue"
+
+    # sample_pair_3: Approaching (1.97x), xc1=500.0 < 512 -> Yaw Right
+    s3 = analyze_frame_pair(
+        [_det("drone", [456, 462, 551, 552], 28.0)],
+        [_det("drone", [432, 446, 568, 570], 15.0)],
+        None,
+        None,
+        shape,
+    )
+    assert s3["primary_motion"] == "Approaching Fast"
+    assert s3["command"] == "Yaw Right"
+
+
 def test_receding_distant_bird_stays_continue() -> None:
     """Distant receding/stationary bird does not trigger evasive yaw."""
     shape = (720, 1280)
@@ -140,6 +178,7 @@ if __name__ == "__main__":
     test_fast_approaching_bird_moving_left_yaws_right()
     test_head_on_approaching_drone_chooses_sideways_never_brake()
     test_crossing_bird_classified_and_evaded()
+    test_sample_pairs_exact_from_answers_txt()
     test_receding_distant_bird_stays_continue()
     test_pipeline_pair_hud_and_zip_grouping()
     print("All Moving Threats twist tests PASSED!")
