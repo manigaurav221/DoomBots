@@ -101,7 +101,12 @@ def extract_pairs_from_zip(
     else:
         flat = [(fname, data) for _, fname, data in entries]
         for i in range(0, len(flat) - 1, 2):
-            pid = f"pair_{i // 2 + 1:02d}"
+            stem_t = Path(flat[i][0]).stem
+            stem_t1 = Path(flat[i + 1][0]).stem
+            if stem_t.endswith("_t") and stem_t1.endswith("_t1") and stem_t[:-2] == stem_t1[:-3]:
+                pid = stem_t[:-2]
+            else:
+                pid = f"pair_{i // 2 + 1:02d}"
             pairs.append((pid, flat[i], flat[i + 1]))
         if len(flat) % 2 == 1:
             unpaired.append(flat[-1][0])
@@ -279,6 +284,94 @@ def _render_batch_latency_details(
             s1.metric("Avg Wire Filter", f"{np.mean([r['timings_ms'].get('preprocess', 0.0) for r in results]):.1f} ms")
             s2.metric("Avg Parallel YOLO + Depth", f"{np.mean([r['timings_ms'].get('perception_parallel', 0.0) for r in results]):.1f} ms")
             s3.metric("Avg Distance + Grid", f"{np.mean([r['timings_ms'].get('postprocess', 0.0) for r in results]):.1f} ms")
+
+
+def _format_obstacles(detections: list[dict[str, Any]]) -> str:
+    """Return comma-separated obstacle class names sorted by closest distance."""
+    obs, _ = _format_obstacles_and_distances(detections)
+    return obs
+
+
+def _format_obstacles_and_distances(detections: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return aligned (obstacles, distances_m) strings sorted by closest distance."""
+    if not detections:
+        return "none", "-"
+    ordered = sorted(
+        detections,
+        key=lambda d: (float(d.get("distance_m", 9999.0)), -float(d.get("confidence", 0.0))),
+    )
+    obs_list: list[str] = []
+    dist_list: list[str] = []
+    for det in ordered:
+        obs_list.append(str(det.get("class_name", "unknown")))
+        dist_list.append(f"{float(det.get('distance_m', 0.0)):.1f}")
+    return ", ".join(obs_list), ", ".join(dist_list)
+
+
+def _build_normal_summary_df(results: list[dict[str, Any]]) -> pd.DataFrame:
+    """Build CSV DataFrame: image name, obstacle, distance (m), risk, command."""
+    rows = []
+    for r in results:
+        obs_str, dist_str = _format_obstacles_and_distances(r.get("detections", []))
+        rows.append(
+            {
+                "image name": str(r["filename"]),
+                "obstacle": obs_str,
+                "distance (m)": dist_str,
+                "risk": str(r["risk"]),
+                "command": str(r["command"]),
+            }
+        )
+    return pd.DataFrame(rows, columns=["image name", "obstacle", "distance (m)", "risk", "command"])
+
+
+def _format_motion_label(r: dict[str, Any]) -> str:
+    """Format crisp motion direction (e.g. 'moving right', 'approaching forward')."""
+    tracks = r.get("motion_tracks") or []
+    if not tracks:
+        pm = str(r.get("primary_motion", ""))
+        return "no moving obstacle" if pm in ("", "None", "Detected") else pm.lower()
+    top = tracks[0]
+    mtype = str(top.get("motion_type") or top.get("motion_state") or "")
+    ldir = str(top.get("lateral_dir") or top.get("crossing_dir") or "").lower()
+    if mtype == "Crossing Right" or (mtype.lower() == "crossing" and ldir == "right"):
+        return "moving right"
+    if mtype == "Crossing Left" or (mtype.lower() == "crossing" and ldir == "left"):
+        return "moving left"
+    if "approaching" in mtype.lower():
+        if ldir in ("left", "right"):
+            return f"approaching & moving {ldir}"
+        return "approaching forward (head-on)"
+    if "stationary" in mtype.lower() or "receding" in mtype.lower():
+        return "stationary / receding"
+    return mtype.lower() if mtype else "no moving obstacle"
+
+
+def _build_pair_summary_df(pair_results: list[dict[str, Any]]) -> pd.DataFrame:
+    """Build CSV DataFrame: image pair name, obstacle, distance (m), motion of drone, risk, command."""
+    rows = []
+    for r in pair_results:
+        tracks = r.get("motion_tracks") or []
+        if tracks:
+            obs = str(tracks[0].get("class_name", "unknown"))
+            dist_val = tracks[0].get("distance_t1_m")
+            dist_str = f"{float(dist_val):.1f}" if dist_val is not None else _format_obstacles_and_distances(r.get("detections", []))[1]
+        else:
+            obs, dist_str = _format_obstacles_and_distances(r.get("detections", []))
+        rows.append(
+            {
+                "image pair name": str(r["pair_id"]),
+                "obstacle": obs,
+                "distance (m)": dist_str,
+                "motion of drone": _format_motion_label(r),
+                "risk": str(r["risk"]),
+                "command": str(r["command"]),
+            }
+        )
+    return pd.DataFrame(
+        rows,
+        columns=["image pair name", "obstacle", "distance (m)", "motion of drone", "risk", "command"],
+    )
 
 
 @st.cache_data
@@ -590,25 +683,35 @@ def _render_batch_zip_tab(
     m4.metric("Critical Frames", int((results_df["risk"] == "Critical").sum()))
     _render_batch_latency_details(results, stats, is_pair=False)
 
-    dl1, dl2 = st.columns(2)
+    normal_summary_df = _build_normal_summary_df(results)
+
+    dl1, dl2, dl3 = st.columns(3)
     with dl1:
         st.download_button(
-            "Download results.csv",
-            data=results_df.to_csv(index=False).encode("utf-8"),
+            "Download Summary CSV",
+            data=normal_summary_df.to_csv(index=False).encode("utf-8"),
             file_name="results.csv",
             mime="text/csv",
             use_container_width=True,
         )
     with dl2:
         st.download_button(
-            "Download Annotated HUD Images (.zip)",
+            "Download Full JSON CSV",
+            data=results_df.to_csv(index=False).encode("utf-8"),
+            file_name="results_full.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with dl3:
+        st.download_button(
+            "Download Annotated HUDs (.zip)",
             data=build_annotated_zip_bytes(annotated_items),
             file_name="annotated_hud_outputs.zip",
             mime="application/zip",
             use_container_width=True,
         )
 
-    st.subheader("Batch Results Preview (`results.csv`)")
+    st.subheader("Batch Results Preview")
     s1, s2 = st.columns(2)
     with s1:
         st.caption("Risk Distribution")
@@ -624,7 +727,7 @@ def _render_batch_zip_tab(
             use_container_width=True,
             hide_index=True,
         )
-    preview_df = results_df.copy()
+    preview_df = normal_summary_df.copy()
     preview_df["latency_ms"] = [round(float(r["timings_ms"]["total"]), 1) for r in results]
     st.dataframe(preview_df, use_container_width=True, hide_index=True)
 
@@ -660,18 +763,26 @@ def _render_motion_table(motion_tracks: list[dict[str, Any]]) -> None:
     if not motion_tracks:
         st.info("No matched moving objects between frame t and frame t+1.")
         return
-    rows = [
-        {
-            "Class": tr["class_name"],
-            "Motion Verdict": tr["motion_type"],
-            "Lateral Direction": tr["lateral_dir"],
-            "Box Growth (%)": f"{tr['area_change_pct']:+.1f}%",
-            "dx (norm)": f"{tr['dx']:+.3f}",
-            "Dist t (m)": tr["distance_t_m"],
-            "Dist t+1 (m)": tr["distance_t1_m"],
-        }
-        for tr in motion_tracks
-    ]
+    rows = []
+    for tr in motion_tracks:
+        verdict = tr.get("motion_type") or tr.get("motion_state", "unknown")
+        ldir = tr.get("lateral_dir") or tr.get("crossing_dir", "none")
+        if "area_change_pct" in tr:
+            growth_pct = float(tr["area_change_pct"])
+        else:
+            growth_pct = (float(tr.get("area_ratio", 1.0)) - 1.0) * 100.0
+        dx_val = float(tr.get("dx", tr.get("dx_norm", 0.0)))
+        rows.append(
+            {
+                "Class": tr.get("class_name", "unknown"),
+                "Motion Verdict": verdict,
+                "Lateral Direction": ldir,
+                "Box Growth (%)": f"{growth_pct:+.1f}%",
+                "dx (norm)": f"{dx_val:+.3f}",
+                "Dist t (m)": tr.get("distance_t_m", "-"),
+                "Dist t+1 (m)": tr.get("distance_t1_m", "-"),
+            }
+        )
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
@@ -816,28 +927,16 @@ def _render_moving_threats_tab(
     )
     _render_batch_latency_details(pair_results, pair_stats, is_pair=True)
 
-    motion_summary_df = pd.DataFrame(
-        [
-            {
-                "Pair ID": r["pair_id"],
-                "Frame t": r["frame_t"]["filename"],
-                "Frame t+1": r["frame_t1"]["filename"],
-                "Motion": r["primary_motion"],
-                "Risk": r["risk"],
-                "Command": r["command"],
-                "Latency (ms)": round(float(r["timings_ms"]["total"]), 1),
-                "Reason": r["reason"],
-            }
-            for r in pair_results
-        ]
-    )
+    pair_summary_df = _build_pair_summary_df(pair_results)
+    motion_summary_df = pair_summary_df.copy()
+    motion_summary_df["latency_ms"] = [round(float(r["timings_ms"]["total"]), 1) for r in pair_results]
 
     d1, d2 = st.columns(2)
     with d1:
         st.download_button(
-            "Download results.csv",
-            data=pair_df.to_csv(index=False).encode("utf-8"),
-            file_name="results.csv",
+            "Download Pair results.csv",
+            data=pair_summary_df.to_csv(index=False).encode("utf-8"),
+            file_name="pair_results.csv",
             mime="text/csv",
             use_container_width=True,
             key="pair_zip_csv",

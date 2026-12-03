@@ -584,7 +584,15 @@ class ObstacleAvoidancePipeline:
 
         img_shape = res_t1["image_bgr"].shape[:2]
         supports_motion_info = "motion_info" in inspect.signature(self._analyze_scene).parameters
-        if supports_motion_info and _real_match_motion is not None:
+        if self._analyze_frame_pair is not None:
+            pair_scene = self._analyze_frame_pair(
+                res_t["detections"],
+                res_t1["detections"],
+                res_t["depth_map"],
+                res_t1["depth_map"],
+                img_shape,
+            )
+        elif supports_motion_info and _real_match_motion is not None:
             motion_info = _real_match_motion(res_t["detections"], res_t1["detections"], img_shape)
             pair_scene = self._analyze_scene(
                 res_t1["detections"],
@@ -595,14 +603,6 @@ class ObstacleAvoidancePipeline:
             pair_scene = dict(pair_scene)
             pair_scene.setdefault("motion_tracks", motion_info if isinstance(motion_info, list) else [])
             pair_scene.setdefault("primary_motion", "Detected")
-        elif self._analyze_frame_pair is not None:
-            pair_scene = self._analyze_frame_pair(
-                res_t["detections"],
-                res_t1["detections"],
-                res_t["depth_map"],
-                res_t1["depth_map"],
-                img_shape,
-            )
         else:
             pair_scene = {
                 "grid_clearance": res_t1["grid_clearance"],
