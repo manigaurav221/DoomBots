@@ -49,8 +49,12 @@ except ImportError:
     _real_annotate_distances = None
 
 try:
-    from grid import analyze_scene as _real_analyze_scene
+    from grid import (
+        analyze_frame_pair as _real_analyze_frame_pair,
+        analyze_scene as _real_analyze_scene,
+    )
 except ImportError:
+    _real_analyze_frame_pair = None
     _real_analyze_scene = None
 
 
@@ -157,6 +161,63 @@ def _detect_wire_boxes_cv(img_bgr: np.ndarray, max_boxes: int = 5) -> list[tuple
     return boxes
 
 
+def _detect_aerial_blobs_cv(
+    img_bgr: np.ndarray,
+    exclude_boxes: Sequence[tuple[int, int, int, int, float]],
+    max_boxes: int = 4,
+) -> list[tuple[int, int, int, int, float, int]]:
+    """
+    Lightweight fallback detector for compact aerial silhouettes (drone/bird)
+    when detect.py is absent. Skips regions already claimed by wire spans.
+    """
+    h, w = img_bgr.shape[:2]
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 4.0:
+        return []
+
+    # Local contrast against blurred background catches dark/bright compact flyers
+    bg = cv2.GaussianBlur(gray, (0, 0), sigmaX=max(11.0, 0.025 * max(w, h)))
+    diff = cv2.absdiff(gray, bg)
+    thresh = max(24.0, float(np.percentile(diff, 97.5)))
+    mask = (diff >= thresh).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    frame_area = float(w * h)
+    candidates: list[tuple[int, int, int, int, float, int, float]] = []
+
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        area = float(bw * bh)
+        if area < 0.0008 * frame_area or area > 0.22 * frame_area:
+            continue
+        aspect = bw / max(1.0, float(bh))
+        if aspect < 0.35 or aspect > 4.0:
+            continue
+
+        x1, y1, x2, y2 = x, y, x + bw, y + bh
+        # Skip if heavily overlapping any wire span box
+        overlaps_wire = False
+        for wx1, wy1, wx2, wy2, _ in exclude_boxes:
+            ix = max(0, min(x2, wx2) - max(x1, wx1))
+            iy = max(0, min(y2, wy2) - max(y1, wy1))
+            if ix * iy > 0.35 * area:
+                overlaps_wire = True
+                break
+        if overlaps_wire:
+            continue
+
+        pad = max(6, int(0.08 * max(bw, bh)))
+        bx1, by1 = max(0, x1 - pad), max(0, y1 - pad)
+        bx2, by2 = min(w - 1, x2 + pad), min(h - 1, y2 + pad)
+        cls_id = 4 if aspect >= 1.15 else 5  # drone vs bird heuristic for fallback
+        conf = float(np.clip(0.68 + 0.20 * min(1.0, area / (0.04 * frame_area)), 0.68, 0.89))
+        candidates.append((bx1, by1, bx2, by2, round(conf, 4), cls_id, area))
+
+    candidates.sort(key=lambda item: item[6], reverse=True)
+    return [(x1, y1, x2, y2, conf, cid) for x1, y1, x2, y2, conf, cid, _ in candidates[:max_boxes]]
+
+
 class _MockObstacleDetector:
     """Contract-compliant fallback detector used before detect.py is merged."""
 
@@ -171,22 +232,28 @@ class _MockObstacleDetector:
         self.conf_thresh = conf_thresh
 
     def predict(self, img_bgr: np.ndarray) -> list[dict[str, Any]]:
-        """Detect thin wire spans via CV fallback; return [] on clear uniform frames."""
+        """Detect thin wires and compact flyers via CV fallback; return [] on clear uniform frames."""
         h, w = img_bgr.shape[:2]
         if float(img_bgr.mean()) > 235.0 and float(img_bgr.std()) < 10.0:
             return []
 
         wire_boxes = _detect_wire_boxes_cv(img_bgr)
+        blob_boxes = _detect_aerial_blobs_cv(img_bgr, exclude_boxes=wire_boxes)
+
         detections: list[dict[str, Any]] = []
-        for x1, y1, x2, y2, conf in wire_boxes:
+        combined = [
+            (x1, y1, x2, y2, conf, 0) for x1, y1, x2, y2, conf in wire_boxes
+        ] + list(blob_boxes)
+
+        for x1, y1, x2, y2, conf, cid in combined:
             if conf < self.conf_thresh:
                 continue
             bw, bh = (x2 - x1) / w, (y2 - y1) / h
             xc, yc = (x1 + x2) / (2.0 * w), (y1 + y2) / (2.0 * h)
             detections.append(
                 {
-                    "class_id": 0,
-                    "class_name": CLASSES[0],
+                    "class_id": cid,
+                    "class_name": CLASSES[cid],
                     "confidence": conf,
                     "bbox_xyxy": [x1, y1, x2, y2],
                     "bbox_norm": [round(xc, 4), round(yc, 4), round(bw, 4), round(bh, 4)],
@@ -350,6 +417,7 @@ class ObstacleAvoidancePipeline:
         yolo_weights: Optional[str] = None,
         depth_weights: Optional[str] = None,
         imgsz: int = 640,
+        depth_input_size: int = 392,
         conf_thresh: float = 0.25,
         force_mock: bool = False,
     ) -> None:
@@ -366,7 +434,7 @@ class ObstacleAvoidancePipeline:
                 self.detector = _RealObstacleDetector(
                     weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
                 )
-            except (FileNotFoundError, TypeError, ValueError):
+            except (FileNotFoundError, TypeError, ValueError, RuntimeError):
                 use_real_det = False
                 self.detector = _MockObstacleDetector(
                     weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
@@ -378,16 +446,28 @@ class ObstacleAvoidancePipeline:
 
         if use_real_dep:
             try:
-                self.depth_estimator = _RealDepthEstimator(model_path=depth_weights)
-            except (FileNotFoundError, TypeError, ValueError):
+                self.depth_estimator = _RealDepthEstimator(
+                    model_path=depth_weights, input_size=depth_input_size
+                )
+            except (FileNotFoundError, TypeError, ValueError, RuntimeError):
                 use_real_dep = False
-                self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
+                self.depth_estimator = _MockDepthEstimator(
+                    model_path=depth_weights, input_size=depth_input_size
+                )
         else:
-            self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
+            self.depth_estimator = _MockDepthEstimator(
+                model_path=depth_weights, input_size=depth_input_size
+            )
+
+        # annotate_distances operates on depth_map + bboxes and requires no ONNX session
+        use_real_dist = (not force_mock) and (_real_annotate_distances is not None)
         self._annotate_distances = (
-            _real_annotate_distances if use_real_dep else _mock_annotate_distances
+            _real_annotate_distances if use_real_dist else _mock_annotate_distances
         )
         self._analyze_scene = _real_analyze_scene if use_real_grid else _mock_analyze_scene
+        self._analyze_frame_pair = (
+            _real_analyze_frame_pair if (use_real_grid and _real_analyze_frame_pair is not None) else None
+        )
 
         self.using_mocks = {
             "detect": not use_real_det,
@@ -481,3 +561,99 @@ class ObstacleAvoidancePipeline:
             "images_per_sec": round(total_items / elapsed_s, 2) if total_items > 0 else 0.0,
         }
         return results, build_results_dataframe(results), stats
+
+    def run_pair(
+        self,
+        source_t: Union[str, Path, bytes, np.ndarray],
+        source_t1: Union[str, Path, bytes, np.ndarray],
+        filename_t: str = "frame_t.jpg",
+        filename_t1: str = "frame_t1.jpg",
+        pair_id: str = "pair_01",
+        apply_wire_filter: bool = True,
+    ) -> dict[str, Any]:
+        """Run temporal Moving Threats analysis across frame t and frame t+1."""
+        t0 = time.perf_counter()
+        res_t = self.run_image(source_t, filename=filename_t, apply_wire_filter=apply_wire_filter)
+        res_t1 = self.run_image(source_t1, filename=filename_t1, apply_wire_filter=apply_wire_filter)
+
+        img_shape = res_t1["image_bgr"].shape[:2]
+        if self._analyze_frame_pair is not None:
+            pair_scene = self._analyze_frame_pair(
+                res_t["detections"],
+                res_t1["detections"],
+                res_t["depth_map"],
+                res_t1["depth_map"],
+                img_shape,
+            )
+        else:
+            pair_scene = {
+                "grid_clearance": res_t1["grid_clearance"],
+                "risk": res_t1["risk"],
+                "command": res_t1["command"],
+                "reason": res_t1["reason"],
+                "escape_target_cell": res_t1.get("escape_target_cell"),
+                "motion_tracks": [],
+                "primary_motion": "None",
+                "latency_ms": 0.0,
+            }
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "pair_id": pair_id,
+            "frame_t": res_t,
+            "frame_t1": res_t1,
+            "filename": res_t1["filename"],
+            "detections": res_t1["detections"],
+            "grid_clearance": np.asarray(pair_scene["grid_clearance"], dtype=np.float32),
+            "risk": pair_scene["risk"],
+            "command": pair_scene["command"],
+            "reason": pair_scene["reason"],
+            "escape_target_cell": pair_scene.get("escape_target_cell"),
+            "motion_tracks": pair_scene.get("motion_tracks", []),
+            "primary_motion": pair_scene.get("primary_motion", "None"),
+            "timings_ms": {
+                "frame_t": res_t["timings_ms"]["total"],
+                "frame_t1": res_t1["timings_ms"]["total"],
+                "motion_planner": round(float(pair_scene.get("latency_ms", 0.0)), 2),
+                "total": round(total_ms, 2),
+            },
+            "using_mocks": dict(self.using_mocks),
+        }
+
+    def run_pair_batch(
+        self,
+        pair_items: Sequence[tuple[str, tuple[str, Any], tuple[str, Any]]],
+        apply_wire_filter: bool = True,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ) -> tuple[list[dict[str, Any]], pd.DataFrame, dict[str, float]]:
+        """Process a batch of (pair_id, (name_t, src_t), (name_t1, src_t1)) pairs."""
+        pair_results: list[dict[str, Any]] = []
+        total_pairs = len(pair_items)
+        t0 = time.perf_counter()
+
+        for idx, (pid, (name_t, src_t), (name_t1, src_t1)) in enumerate(pair_items, start=1):
+            res = self.run_pair(
+                src_t,
+                src_t1,
+                filename_t=name_t,
+                filename_t1=name_t1,
+                pair_id=pid,
+                apply_wire_filter=apply_wire_filter,
+            )
+            pair_results.append(res)
+            if progress_callback is not None:
+                progress_callback(idx, total_pairs, pid)
+
+        elapsed_s = max(1e-6, time.perf_counter() - t0)
+        avg_ms = (
+            sum(r["timings_ms"]["total"] for r in pair_results) / total_pairs
+            if total_pairs > 0
+            else 0.0
+        )
+        stats = {
+            "count": float(total_pairs),
+            "elapsed_s": round(elapsed_s, 3),
+            "avg_ms": round(avg_ms, 2),
+            "pairs_per_sec": round(total_pairs / elapsed_s, 2) if total_pairs > 0 else 0.0,
+        }
+        return pair_results, build_results_dataframe(pair_results), stats

@@ -86,5 +86,33 @@ def test_single_and_batch_pipeline() -> None:
         pipe.close()
 
 
+def test_live_grid_and_depth_integration() -> None:
+    depth_path = Path("models/depth_v2_small.onnx")
+    pipe = ObstacleAvoidancePipeline(
+        depth_weights=str(depth_path) if depth_path.exists() else None,
+        depth_input_size=266,
+        force_mock=False,
+    )
+    try:
+        assert pipe.using_mocks["grid"] is False, "Expected live grid.py to be wired"
+
+        grad = np.linspace(195, 130, 720, dtype=np.uint8)[:, None]
+        wire_img = np.repeat(np.repeat(grad, 1280, axis=1)[:, :, None], 3, axis=2)
+        cv2.line(wire_img, (40, 360), (1240, 355), (20, 20, 25), 3, cv2.LINE_AA)
+
+        res = pipe.run_image(wire_img, filename="live_integration.jpg")
+        assert res["risk"] in VALID_RISKS
+        assert res["command"] in VALID_COMMANDS
+        assert res["grid_clearance"].shape == (3, 3)
+        print(
+            "Live integration PASSED | "
+            f"mocks={res['using_mocks']} | "
+            f"risk={res['risk']} | cmd={res['command']} | total_ms={res['timings_ms']['total']}ms"
+        )
+    finally:
+        pipe.close()
+
+
 if __name__ == "__main__":
     test_single_and_batch_pipeline()
+    test_live_grid_and_depth_integration()

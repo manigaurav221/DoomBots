@@ -42,6 +42,54 @@ def extract_images_from_zip(zip_bytes: bytes) -> list[tuple[str, bytes]]:
     return items
 
 
+def extract_pairs_from_zip(
+    zip_bytes: bytes,
+) -> tuple[list[tuple[str, tuple[str, bytes], tuple[str, bytes]]], list[str]]:
+    """Group ZIP images into (pair_id, (name_t, bytes_t), (name_t1, bytes_t1)) pairs.
+
+    Supports either subfolders per pair (e.g. pair_01/t.jpg, pair_01/t1.jpg)
+    or flat consecutive sorted files (frame_01_t.jpg, frame_01_t1.jpg, ...).
+    """
+    entries: list[tuple[str, str, bytes]] = []
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in sorted(zf.infolist(), key=lambda i: i.filename):
+            if info.is_dir():
+                continue
+            parts = Path(info.filename).parts
+            if any(p.startswith("__MACOSX") or p.startswith("._") for p in parts):
+                continue
+            if Path(info.filename).suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            parent = str(Path(info.filename).parent)
+            entries.append((parent, Path(info.filename).name, zf.read(info)))
+
+    by_folder: dict[str, list[tuple[str, bytes]]] = {}
+    for parent, fname, data in entries:
+        by_folder.setdefault(parent, []).append((fname, data))
+
+    pairs: list[tuple[str, tuple[str, bytes], tuple[str, bytes]]] = []
+    unpaired: list[str] = []
+
+    # Use subfolder grouping when multiple subfolders each contain >= 2 frames
+    multi_folder = len(by_folder) > 1 and all(len(v) >= 2 for v in by_folder.values())
+    if multi_folder:
+        for folder, imgs in sorted(by_folder.items()):
+            for i in range(0, len(imgs) - 1, 2):
+                pid = Path(folder).name if len(imgs) == 2 else f"{Path(folder).name}_{i // 2 + 1:02d}"
+                pairs.append((pid, imgs[i], imgs[i + 1]))
+            if len(imgs) % 2 == 1:
+                unpaired.append(f"{folder}/{imgs[-1][0]}")
+    else:
+        flat = [(fname, data) for _, fname, data in entries]
+        for i in range(0, len(flat) - 1, 2):
+            pid = f"pair_{i // 2 + 1:02d}"
+            pairs.append((pid, flat[i], flat[i + 1]))
+        if len(flat) % 2 == 1:
+            unpaired.append(flat[-1][0])
+
+    return pairs, unpaired
+
+
 def encode_image_png_bytes(img_bgr: np.ndarray) -> bytes:
     """Encode a BGR image into PNG bytes for display/download."""
     ok, buf = cv2.imencode(".png", img_bgr)
@@ -60,11 +108,20 @@ def build_annotated_zip_bytes(annotated_items: list[tuple[str, np.ndarray]]) -> 
     return buf.getvalue()
 
 
+def _resolve_default_weight(candidates: list[str], fallback: str) -> str:
+    """Return the first candidate weights path that exists on disk, or fallback."""
+    for path in candidates:
+        if Path(path).exists():
+            return path
+    return fallback
+
+
 @st.cache_resource(show_spinner="Loading perception & avoidance pipeline...")
 def load_pipeline(
     yolo_weights: str,
     depth_weights: str,
     imgsz: int,
+    depth_input_size: int,
     conf_thresh: float,
     force_mock: bool,
 ) -> ObstacleAvoidancePipeline:
@@ -73,6 +130,7 @@ def load_pipeline(
         yolo_weights=yolo_weights or None,
         depth_weights=depth_weights or None,
         imgsz=imgsz,
+        depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
         force_mock=force_mock,
     )
@@ -179,6 +237,14 @@ def _render_single_image_tab(
 
     _render_grid_and_detections(res)
 
+    with st.expander("Stage Latency Breakdown (ms)", expanded=False):
+        t = res["timings_ms"]
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("Wire Filter", f"{t['preprocess']:.1f} ms")
+        t2.metric("Parallel YOLO + Depth", f"{t['perception_parallel']:.1f} ms")
+        t3.metric("Distance + 3×3 Grid", f"{t['postprocess']:.1f} ms")
+        t4.metric("Total Pipeline", f"{t['total']:.1f} ms")
+
     single_df = build_results_dataframe([res])
     d1, d2 = st.columns(2)
     with d1:
@@ -270,20 +336,257 @@ def _render_batch_zip_tab(
         )
 
     st.subheader("Batch Results Preview (`results.csv`)")
+    s1, s2 = st.columns(2)
+    with s1:
+        st.caption("Risk Distribution")
+        st.dataframe(
+            results_df["risk"].value_counts().rename_axis("Risk").reset_index(name="Frames"),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with s2:
+        st.caption("Command Distribution")
+        st.dataframe(
+            results_df["command"].value_counts().rename_axis("Command").reset_index(name="Frames"),
+            use_container_width=True,
+            hide_index=True,
+        )
     st.dataframe(results_df, use_container_width=True, hide_index=True)
 
     st.subheader("Frame Inspector")
-    filenames = [r["filename"] for r in results]
+    risk_filter = st.selectbox(
+        "Filter by Risk Level",
+        options=["All", "Critical", "High", "Medium", "Low"],
+        index=0,
+    )
+    filtered_indices = [
+        i for i, r in enumerate(results) if risk_filter == "All" or r["risk"] == risk_filter
+    ]
+    if not filtered_indices:
+        st.info(f"No frames matched risk level '{risk_filter}'.")
+        return
+
     selected_idx = st.selectbox(
         "Inspect annotated frame",
-        options=range(len(filenames)),
-        format_func=lambda idx: f"{filenames[idx]} — {results[idx]['risk']} | {results[idx]['command']}",
+        options=filtered_indices,
+        format_func=lambda idx: f"{results[idx]['filename']} — {results[idx]['risk']} | {results[idx]['command']}",
     )
     sel_res = results[selected_idx]
     _, sel_hud = annotated_items[selected_idx]
     st.image(cv2.cvtColor(sel_hud, cv2.COLOR_BGR2RGB), use_container_width=True)
     _render_risk_and_command(sel_res)
     _render_grid_and_detections(sel_res)
+
+
+def _render_motion_table(motion_tracks: list[dict[str, Any]]) -> None:
+    """Display frame t -> frame t+1 motion kinematics for matched objects."""
+    st.subheader("Tracked Threat Kinematics (t → t+1)")
+    if not motion_tracks:
+        st.info("No matched moving objects between frame t and frame t+1.")
+        return
+    rows = [
+        {
+            "Class": tr["class_name"],
+            "Motion Verdict": tr["motion_type"],
+            "Lateral Direction": tr["lateral_dir"],
+            "Box Growth (%)": f"{tr['area_change_pct']:+.1f}%",
+            "dx (norm)": f"{tr['dx']:+.3f}",
+            "Dist t (m)": tr["distance_t_m"],
+            "Dist t+1 (m)": tr["distance_t1_m"],
+        }
+        for tr in motion_tracks
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def _render_moving_threats_tab(
+    pipeline: ObstacleAvoidancePipeline,
+    apply_wire_filter: bool,
+    show_grid: bool,
+) -> None:
+    """Time Stone Twist UI: analyze frame t and frame t+1 pairs for moving drones/birds."""
+    st.caption(
+        "Upload a frame pair (t and t+1) or a ZIP of pairs to detect approaching vs. crossing drones/birds "
+        "and choose a sideways evasive maneuver away from their motion."
+    )
+
+    pair_mode = st.radio(
+        "Pair Input Mode",
+        options=["Single Frame Pair (t & t+1)", "Batch ZIP of Pairs"],
+        horizontal=True,
+    )
+
+    if pair_mode == "Single Frame Pair (t & t+1)":
+        u1, u2 = st.columns(2)
+        with u1:
+            up_t = st.file_uploader("Upload Frame t (JPG / PNG)", type=["jpg", "jpeg", "png"], key="pair_t")
+        with u2:
+            up_t1 = st.file_uploader("Upload Frame t+1 (JPG / PNG)", type=["jpg", "jpeg", "png"], key="pair_t1")
+
+        if up_t is None or up_t1 is None:
+            st.info("Upload both **Frame t** and **Frame t+1** to evaluate threat motion and sideways evasion.")
+            return
+
+        pair_res = pipeline.run_pair(
+            up_t.getvalue(),
+            up_t1.getvalue(),
+            filename_t=up_t.name,
+            filename_t1=up_t1.name,
+            pair_id="pair_01",
+            apply_wire_filter=apply_wire_filter,
+        )
+
+        st.metric("Primary Threat Motion", str(pair_res["primary_motion"]))
+        _render_risk_and_command(pair_res)
+
+        hud_t = draw_cockpit_hud(
+            pair_res["frame_t"]["image_bgr"],
+            pair_res["frame_t"]["detections"],
+            pair_res["frame_t"],
+            latency_ms=pair_res["timings_ms"]["frame_t"],
+            show_grid=show_grid,
+        )
+        hud_t1 = draw_cockpit_hud(
+            pair_res["frame_t1"]["image_bgr"],
+            pair_res["frame_t1"]["detections"],
+            pair_res,
+            latency_ms=pair_res["timings_ms"]["total"],
+            show_grid=show_grid,
+            motion_tracks=pair_res["motion_tracks"],
+        )
+
+        v1, v2 = st.columns(2)
+        with v1:
+            st.caption(f"Frame t — {up_t.name}")
+            st.image(cv2.cvtColor(hud_t, cv2.COLOR_BGR2RGB), use_container_width=True)
+        with v2:
+            st.caption(f"Frame t+1 + Motion Vectors — {up_t1.name}")
+            st.image(cv2.cvtColor(hud_t1, cv2.COLOR_BGR2RGB), use_container_width=True)
+
+        _render_motion_table(pair_res["motion_tracks"])
+        _render_grid_and_detections(pair_res)
+
+        pair_df = build_results_dataframe([pair_res])
+        dl1, dl2 = st.columns(2)
+        with dl1:
+            st.download_button(
+                "Download results.csv",
+                data=pair_df.to_csv(index=False).encode("utf-8"),
+                file_name="results.csv",
+                mime="text/csv",
+                use_container_width=True,
+                key="pair_single_csv",
+            )
+        with dl2:
+            st.download_button(
+                "Download Annotated Frame t+1 HUD (.png)",
+                data=encode_image_png_bytes(hud_t1),
+                file_name=f"{Path(up_t1.name).stem}_pair_hud.png",
+                mime="image/png",
+                use_container_width=True,
+                key="pair_single_png",
+            )
+        return
+
+    uploaded_pair_zip = st.file_uploader(
+        "Upload a ZIP containing frame pairs (subfolders or sorted t, t+1 images)",
+        type=["zip"],
+        key="pair_zip_uploader",
+    )
+    if uploaded_pair_zip is None:
+        return
+
+    pairs, unpaired = extract_pairs_from_zip(uploaded_pair_zip.getvalue())
+    if unpaired:
+        st.warning(f"Ignored {len(unpaired)} unpaired image(s): {', '.join(unpaired[:5])}")
+    if not pairs:
+        st.warning("No valid image pairs found in the uploaded ZIP.")
+        return
+
+    st.write(f"Found **{len(pairs)}** frame pairs in `{uploaded_pair_zip.name}`.")
+    pbar = st.progress(0.0, text="Evaluating moving threat pairs...")
+    pair_results, pair_df, pair_stats = pipeline.run_pair_batch(
+        pairs,
+        apply_wire_filter=apply_wire_filter,
+        progress_callback=lambda done, tot, pid: pbar.progress(done / max(1, tot), text=f"Pair {done}/{tot}: {pid}"),
+    )
+    pbar.empty()
+
+    annotated_pairs = [
+        (
+            r["filename"],
+            draw_cockpit_hud(
+                r["frame_t1"]["image_bgr"],
+                r["frame_t1"]["detections"],
+                r,
+                latency_ms=r["timings_ms"]["total"],
+                show_grid=show_grid,
+                motion_tracks=r["motion_tracks"],
+            ),
+        )
+        for r in pair_results
+    ]
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Pairs Processed", int(pair_stats["count"]))
+    k2.metric("Avg Latency / Pair", f"{pair_stats['avg_ms']:.1f} ms")
+    k3.metric("Throughput", f"{pair_stats['pairs_per_sec']:.2f} pairs/s")
+    k4.metric(
+        "Approaching Threats",
+        sum(1 for r in pair_results if "Approaching" in str(r["primary_motion"])),
+    )
+
+    motion_summary_df = pd.DataFrame(
+        [
+            {
+                "Pair ID": r["pair_id"],
+                "Frame t": r["frame_t"]["filename"],
+                "Frame t+1": r["frame_t1"]["filename"],
+                "Motion": r["primary_motion"],
+                "Risk": r["risk"],
+                "Command": r["command"],
+                "Reason": r["reason"],
+            }
+            for r in pair_results
+        ]
+    )
+
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button(
+            "Download results.csv",
+            data=pair_df.to_csv(index=False).encode("utf-8"),
+            file_name="results.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="pair_zip_csv",
+        )
+    with d2:
+        st.download_button(
+            "Download Annotated Pair HUDs (.zip)",
+            data=build_annotated_zip_bytes(annotated_pairs),
+            file_name="annotated_pair_hud_outputs.zip",
+            mime="application/zip",
+            use_container_width=True,
+            key="pair_zip_imgs",
+        )
+
+    st.subheader("Moving Threat Pair Results")
+    st.dataframe(motion_summary_df, use_container_width=True, hide_index=True)
+
+    sel_pair_idx = st.selectbox(
+        "Inspect Pair HUD",
+        options=range(len(pair_results)),
+        format_func=lambda idx: (
+            f"{pair_results[idx]['pair_id']} ({pair_results[idx]['primary_motion']}) — "
+            f"{pair_results[idx]['risk']} | {pair_results[idx]['command']}"
+        ),
+    )
+    sel_pr = pair_results[sel_pair_idx]
+    _, sel_hud = annotated_pairs[sel_pair_idx]
+    st.image(cv2.cvtColor(sel_hud, cv2.COLOR_BGR2RGB), use_container_width=True)
+    _render_risk_and_command(sel_pr)
+    _render_motion_table(sel_pr["motion_tracks"])
 
 
 def main() -> None:
@@ -298,11 +601,26 @@ def main() -> None:
         "Sub-200ms onboard perception pipeline: Thin-Wire Filter + YOLOv11s/v8s + Depth Anything V2 + 3×3 Free-Space Planner"
     )
 
+    default_yolo = _resolve_default_weight(
+        ["models/yolo_mlh1.onnx", "models/best.onnx", "models/best.pt", "best.pt"],
+        "models/yolo_mlh1.onnx",
+    )
+    default_depth = _resolve_default_weight(
+        ["models/depth_v2_small.onnx"],
+        "models/depth_v2_small.onnx",
+    )
+
     with st.sidebar:
         st.header("Pipeline Configuration")
-        yolo_weights = st.text_input("Detector Weights (.onnx / .pt)", value="models/yolo_mlh1.onnx")
-        depth_weights = st.text_input("Depth Weights (.onnx)", value="models/depth_v2_small.onnx")
+        yolo_weights = st.text_input("Detector Weights (.onnx / .pt)", value=default_yolo)
+        depth_weights = st.text_input("Depth Weights (.onnx)", value=default_depth)
         imgsz = st.selectbox("Detector Input Size", options=[640, 960, 1024], index=0)
+        depth_input_size = st.selectbox(
+            "Depth Input Size (px)",
+            options=[266, 392, 518],
+            index=1,
+            help="266 is fastest on CPU; 392 balances speed & wire edge detail; 518 is full resolution.",
+        )
         conf_thresh = st.slider("Detection Confidence", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
         apply_wire_filter = st.checkbox("Thin-Wire Edge Filter", value=True)
         show_grid = st.checkbox("Show 3×3 Grid Overlay", value=True)
@@ -315,6 +633,7 @@ def main() -> None:
         yolo_weights=resolved_yolo,
         depth_weights=resolved_depth,
         imgsz=imgsz,
+        depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
         force_mock=force_mock,
     )
@@ -326,11 +645,15 @@ def main() -> None:
             status_txt = "MOCK FALLBACK" if is_mock else "LIVE"
             st.write(f"- `{mod_name}`: **{status_txt}**")
 
-    tab_single, tab_batch = st.tabs(["Single Image Inspection", "Batch ZIP Evaluation"])
+    tab_single, tab_batch, tab_twist = st.tabs(
+        ["Single Image Inspection", "Batch ZIP Evaluation", "Moving Threats (Frame Pair t → t+1)"]
+    )
     with tab_single:
         _render_single_image_tab(pipeline, apply_wire_filter=apply_wire_filter, show_grid=show_grid)
     with tab_batch:
         _render_batch_zip_tab(pipeline, apply_wire_filter=apply_wire_filter, show_grid=show_grid)
+    with tab_twist:
+        _render_moving_threats_tab(pipeline, apply_wire_filter=apply_wire_filter, show_grid=show_grid)
 
 
 if __name__ == "__main__":

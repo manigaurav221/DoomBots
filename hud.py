@@ -407,12 +407,61 @@ def _draw_top_bar_and_ticker(
     )
 
 
+def _draw_motion_tracks(
+    canvas: np.ndarray,
+    motion_tracks: Optional[Sequence[dict[str, Any]]],
+    scale: float,
+) -> None:
+    """Overlay frame t -> t+1 ghost boxes, motion vectors, and approach/crossing tags."""
+    if not motion_tracks:
+        return
+
+    h, w = canvas.shape[:2]
+    fscale = max(0.38, 0.48 * scale)
+    thick = max(2, int(2.2 * scale))
+    bar_h = max(36, int(50 * scale))
+    tick_h = max(28, int(36 * scale))
+    safe_bottom = h - tick_h - 4
+
+    for tr in motion_tracks:
+        motion_type = str(tr.get("motion_type", ""))
+        color = (
+            RISK_COLORS_BGR["Critical"]
+            if motion_type == "Approaching Fast"
+            else (RISK_COLORS_BGR["High"] if "Approaching" in motion_type or "Crossing" in motion_type else HUD_GREEN)
+        )
+
+        tx1, ty1, tx2, ty2 = [int(v) for v in tr["bbox_t"]]
+        cv2.rectangle(canvas, (max(0, tx1), max(0, ty1)), (min(w - 1, tx2), min(h - 1, ty2)), (180, 180, 180), 1, cv2.LINE_AA)
+
+        c0 = tuple(int(v) for v in tr["center_t"])
+        c1 = tuple(int(v) for v in tr["center_t1"])
+        if c0 != c1:
+            cv2.arrowedLine(canvas, c0, c1, color, thick, cv2.LINE_AA, tipLength=0.25)
+
+        bx1, _, _, by2 = [int(v) for v in tr["bbox_t1"]]
+        area_pct = float(tr.get("area_change_pct", 0.0))
+        tag = f"{motion_type.upper()} ({area_pct:+.0f}%)"
+        (tw, th), _ = cv2.getTextSize(tag, FONT, fscale, 1)
+        pad = max(3, int(4 * scale))
+        pill_w = tw + 2 * pad
+        pill_h = th + 2 * pad
+
+        px1 = max(0, min(bx1, w - 1 - pill_w))
+        py1 = min(max(bar_h + 2, by2 + 3), max(bar_h + 2, safe_bottom - pill_h))
+        py2 = min(safe_bottom, py1 + pill_h)
+        _blend_rect(canvas, (px1, py1), (px1 + pill_w, py2), HUD_DARK_BG, 0.82)
+        cv2.rectangle(canvas, (px1, py1), (px1 + pill_w, py2), color, 1)
+        cv2.putText(canvas, tag, (px1 + pad, py2 - pad), FONT, fscale, color, 1, cv2.LINE_AA)
+
+
 def draw_cockpit_hud(
     img_bgr: np.ndarray,
     detections: Sequence[dict[str, Any]],
     scene_result: dict[str, Any],
     latency_ms: float = 0.0,
     show_grid: bool = True,
+    motion_tracks: Optional[Sequence[dict[str, Any]]] = None,
 ) -> np.ndarray:
     """Render the live Drone Cockpit HUD overlay onto a copy of img_bgr."""
     canvas = img_bgr.copy()
@@ -427,11 +476,13 @@ def draw_cockpit_hud(
     command = str(scene_result.get("command", "Continue"))
     reason = str(scene_result.get("reason", ""))
     escape_target_cell = scene_result.get("escape_target_cell")
+    tracks = motion_tracks if motion_tracks is not None else scene_result.get("motion_tracks")
 
     _draw_grid_overlay(canvas, grid_clearance, scale=scale, show_grid=show_grid)
     _draw_artificial_horizon(canvas, scale=scale)
     _draw_escape_vector(canvas, command=command, escape_target_cell=escape_target_cell, risk=risk, scale=scale)
     _draw_detections(canvas, src_bgr=img_bgr, detections=detections, scale=scale)
+    _draw_motion_tracks(canvas, motion_tracks=tracks, scale=scale)
     _draw_top_bar_and_ticker(
         canvas,
         risk=risk,

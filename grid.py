@@ -435,3 +435,221 @@ def analyze_scene(
         "escape_target_cell": escape_cell,
         "latency_ms": latency_ms,
     }
+
+
+MOVING_THREAT_CLASSES: tuple[str, ...] = ("drone", "bird", "helicopter", "airplane")
+
+
+def _box_center_and_area(bbox_xyxy: list[int] | tuple[int, int, int, int], h: int, w: int) -> tuple[float, float, float]:
+    x1, y1, x2, y2 = [float(v) for v in bbox_xyxy]
+    bw = max(1.0, x2 - x1) / max(w, 1)
+    bh = max(1.0, y2 - y1) / max(h, 1)
+    xc = ((x1 + x2) * 0.5) / max(w, 1)
+    yc = ((y1 + y2) * 0.5) / max(h, 1)
+    return xc, yc, bw * bh
+
+
+def _match_pair_detections(
+    det_t: list[dict[str, Any]],
+    det_t1: list[dict[str, Any]],
+    h: int,
+    w: int,
+) -> list[tuple[dict[str, Any], dict[str, Any], float]]:
+    """Greedily match detections from frame t to frame t+1 by class and center distance."""
+    candidates: list[tuple[float, int, int]] = []
+    for i, d0 in enumerate(det_t):
+        b0 = d0.get("bbox_xyxy")
+        if not b0 or len(b0) != 4:
+            continue
+        c0 = _normalize_class_name(d0.get("class_name", ""))
+        xc0, yc0, _ = _box_center_and_area(b0, h, w)
+        for j, d1 in enumerate(det_t1):
+            b1 = d1.get("bbox_xyxy")
+            if not b1 or len(b1) != 4:
+                continue
+            c1 = _normalize_class_name(d1.get("class_name", ""))
+            if c0 != c1:
+                continue
+            xc1, yc1, _ = _box_center_and_area(b1, h, w)
+            dist_norm = float(np.hypot(xc1 - xc0, yc1 - yc0))
+            if dist_norm <= 0.45:
+                candidates.append((dist_norm, i, j))
+
+    candidates.sort(key=lambda item: item[0])
+    used_t: set[int] = set()
+    used_t1: set[int] = set()
+    matches: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+    for dist_norm, i, j in candidates:
+        if i in used_t or j in used_t1:
+            continue
+        used_t.add(i)
+        used_t1.add(j)
+        matches.append((det_t[i], det_t1[j], dist_norm))
+    return matches
+
+
+def analyze_frame_pair(
+    detections_t: list[dict[str, Any]],
+    detections_t1: list[dict[str, Any]],
+    depth_map_t: np.ndarray | None,
+    depth_map_t1: np.ndarray | None,
+    img_shape: tuple[int, ...],
+) -> dict[str, Any]:
+    """Analyze frame t -> frame t+1 motion for drones/birds and pick sideways evasion.
+
+    Determines whether matched moving threats are approaching fast, approaching,
+    crossing left/right, or receding/stationary, and chooses a sideways maneuver
+    (Yaw Left or Yaw Right away from the threat's motion) instead of braking when
+    a threat is approaching fast.
+    """
+    t0 = time.perf_counter()
+    h, w = int(img_shape[0]), int(img_shape[1])
+
+    base_scene = analyze_scene(detections_t1, depth_map_t1, img_shape)
+    grid_clearance = np.asarray(base_scene["grid_clearance"], dtype=np.float32)
+    risk = str(base_scene["risk"])
+    command = str(base_scene["command"])
+    reason = str(base_scene["reason"])
+    escape_cell = base_scene.get("escape_target_cell")
+
+    matches = _match_pair_detections(detections_t, detections_t1, h, w)
+    motion_tracks: list[dict[str, Any]] = []
+
+    for d0, d1, _ in matches:
+        cls_name = _normalize_class_name(d1.get("class_name", "drone"))
+        xc0, yc0, area0 = _box_center_and_area(d0["bbox_xyxy"], h, w)
+        xc1, yc1, area1 = _box_center_and_area(d1["bbox_xyxy"], h, w)
+
+        dx = xc1 - xc0
+        dy = yc1 - yc0
+        area_ratio = area1 / max(area0, 1e-6)
+        dist0 = _estimate_detection_distance(d0, depth_map_t, h, w)
+        dist1 = _estimate_detection_distance(d1, depth_map_t1, h, w)
+        dist_drop = dist0 - dist1
+
+        is_fast_approach = (
+            area_ratio >= 1.25
+            or (dist_drop >= 5.0 and area_ratio >= 1.08)
+            or (dist1 <= 25.0 and area_ratio >= 1.12)
+        )
+        is_approach = area_ratio >= 1.08 or dist_drop >= 2.0
+        is_crossing = abs(dx) >= 0.035
+
+        if is_fast_approach:
+            motion_type = "Approaching Fast"
+        elif is_approach:
+            motion_type = "Approaching"
+        elif is_crossing:
+            motion_type = "Crossing Right" if dx > 0.0 else "Crossing Left"
+        else:
+            motion_type = "Stationary / Receding"
+
+        lateral_dir = "Right" if dx > 0.012 else ("Left" if dx < -0.012 else "Head-On")
+        threat_bonus = 1.4 if cls_name in ("drone", "bird") else 1.0
+        urgency = (
+            (3.0 if is_fast_approach else (1.8 if is_approach else (1.2 if is_crossing else 0.3)))
+            * threat_bonus
+            * _proximity_factor(dist1, d1.get("rel_depth"))
+        )
+
+        motion_tracks.append(
+            {
+                "class_name": cls_name,
+                "bbox_t": [int(v) for v in d0["bbox_xyxy"]],
+                "bbox_t1": [int(v) for v in d1["bbox_xyxy"]],
+                "center_t": (int(round(xc0 * w)), int(round(yc0 * h))),
+                "center_t1": (int(round(xc1 * w)), int(round(yc1 * h))),
+                "xc1": xc1,
+                "dx": round(dx, 4),
+                "dy": round(dy, 4),
+                "area_change_pct": round((area_ratio - 1.0) * 100.0, 1),
+                "distance_t_m": round(dist0, 2),
+                "distance_t1_m": round(dist1, 2),
+                "motion_type": motion_type,
+                "lateral_dir": lateral_dir,
+                "urgency": round(urgency, 4),
+            }
+        )
+
+    motion_tracks.sort(key=lambda tr: tr["urgency"], reverse=True)
+    primary = next(
+        (tr for tr in motion_tracks if tr["class_name"] in MOVING_THREAT_CLASSES and tr["motion_type"] != "Stationary / Receding"),
+        motion_tracks[0] if motion_tracks else None,
+    )
+
+    if primary is not None and primary["motion_type"] in (
+        "Approaching Fast",
+        "Approaching",
+        "Crossing Right",
+        "Crossing Left",
+    ):
+        left_clear = float(grid_clearance[1, 0])
+        right_clear = float(grid_clearance[1, 2])
+        dx = float(primary["dx"])
+        xc1 = float(primary["xc1"])
+
+        # Choose sideways direction away from the threat's lateral motion (or away from its frame side if head-on)
+        if dx > 0.012:
+            pref_cmd, pref_cell, pref_clear = "Yaw Left", (1, 0), left_clear
+            alt_cmd, alt_cell, alt_clear = "Yaw Right", (1, 2), right_clear
+            motion_desc = f"moving right (dx={dx:+.2f})"
+        elif dx < -0.012:
+            pref_cmd, pref_cell, pref_clear = "Yaw Right", (1, 2), right_clear
+            alt_cmd, alt_cell, alt_clear = "Yaw Left", (1, 0), left_clear
+            motion_desc = f"moving left (dx={dx:+.2f})"
+        else:
+            # Dead-center / head-on approach: steer away from threat's side (tie-break by clearer flank)
+            if abs(xc1 - 0.50) >= 0.03:
+                go_left = xc1 >= 0.50
+            else:
+                go_left = left_clear >= right_clear
+            if go_left:
+                pref_cmd, pref_cell, pref_clear = "Yaw Left", (1, 0), left_clear
+                alt_cmd, alt_cell, alt_clear = "Yaw Right", (1, 2), right_clear
+            else:
+                pref_cmd, pref_cell, pref_clear = "Yaw Right", (1, 2), right_clear
+                alt_cmd, alt_cell, alt_clear = "Yaw Left", (1, 0), left_clear
+            motion_desc = "head-on toward center"
+
+        if primary["motion_type"] == "Approaching Fast" or primary["motion_type"] == "Approaching":
+            # Always take sideways evasive action away from motion instead of simply braking
+            if pref_clear >= 20.0 or pref_clear >= alt_clear - 20.0:
+                command, escape_cell = pref_cmd, pref_cell
+            else:
+                command, escape_cell = alt_cmd, alt_cell
+
+            if primary["motion_type"] == "Approaching Fast":
+                risk = "Critical" if primary["distance_t1_m"] <= 35.0 else ("High" if risk == "Low" else risk)
+            elif risk == "Low":
+                risk = "Medium"
+
+            reason = (
+                f"{primary['class_name']} {primary['motion_type'].lower()} "
+                f"({primary['area_change_pct']:+.0f}% box growth, {motion_desc}) at {primary['distance_t1_m']:.1f}m; "
+                f"sideways {command} away from motion."
+            )
+        elif primary["distance_t1_m"] <= 60.0 or risk in ("High", "Critical"):
+            # Crossing threat at close/medium range -> steer away from its crossing path
+            if pref_clear >= 25.0:
+                command, escape_cell = pref_cmd, pref_cell
+            else:
+                command, escape_cell = alt_cmd, alt_cell
+            if risk == "Low":
+                risk = "Medium"
+            reason = (
+                f"{primary['class_name']} {primary['motion_type'].lower()} "
+                f"({motion_desc}) at {primary['distance_t1_m']:.1f}m; "
+                f"sideways {command} away from crossing path."
+            )
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "grid_clearance": grid_clearance,
+        "risk": risk,
+        "command": command,
+        "reason": reason,
+        "escape_target_cell": escape_cell,
+        "motion_tracks": motion_tracks,
+        "primary_motion": primary["motion_type"] if primary else "None",
+        "latency_ms": latency_ms,
+    }
