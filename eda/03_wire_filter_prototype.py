@@ -13,29 +13,20 @@ PLOTS_DIR = Path("eda/plots")
 PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def enhance_thin_wires(img_bgr: np.ndarray, alpha: float = 0.35) -> np.ndarray:
+def enhance_thin_wires(img_bgr: np.ndarray, alpha: float = 0.30) -> np.ndarray:
     """
-    Lightweight edge-enhancement filter for faint power lines against bright sky.
-    Applies CLAHE on luminance + mild Scharr/Laplacian unsharp boost on top 70% (sky/horizon).
+    Lightweight edge-enhancement filter for faint power lines across the full frame.
+    Applies mild CLAHE on luminance + subtle unsharp boost without creating a horizon seam.
     """
-    h = img_bgr.shape[0]
-    sky_end = int(h * 0.70)
-    out = img_bgr.copy()
-    sky = out[:sky_end]
-
-    # Local contrast enhancement on L channel
-    lab = cv2.cvtColor(sky, cv2.COLOR_BGR2LAB)
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8))
     l_eq = clahe.apply(l_ch)
-    sky_clahe = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    img_clahe = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
 
-    # Subtle unsharp mask to sharpen thin wires without blowing up noise
-    blur = cv2.GaussianBlur(sky_clahe, (0, 0), sigmaX=1.2)
-    sky_sharp = cv2.addWeighted(sky_clahe, 1.0 + alpha, blur, -alpha, 0)
-
-    out[:sky_end] = sky_sharp
-    return out
+    # Subtle unsharp mask to sharpen thin wires without blowing up ground texture
+    blur = cv2.GaussianBlur(img_clahe, (0, 0), sigmaX=1.2)
+    return cv2.addWeighted(img_clahe, 1.0 + alpha, blur, -alpha, 0)
 
 
 def find_power_line_images(limit: int = 6) -> list[Path]:
