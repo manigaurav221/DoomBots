@@ -268,15 +268,122 @@ def assess_risk(
     return "Low"
 
 
+def _select_primary_motion(motion_info: dict[str, Any] | list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Extract the highest-priority moving threat record from dict or list[dict]."""
+    if not motion_info:
+        return None
+    if isinstance(motion_info, dict):
+        return motion_info
+
+    priority = {"approaching": 2, "crossing": 1, "static": 0}
+    best: dict[str, Any] | None = None
+    best_key = (-1, -1.0)
+    for item in motion_info:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get("motion_state", "static")).strip().lower()
+        if state != "crossing" and item.get("depth_approaching"):
+            state = "approaching"
+        key = (priority.get(state, 0), float(item.get("area_ratio", 1.0)))
+        if key > best_key:
+            best_key = key
+            best = item
+    return best
+
+
+def _moving_threat_override(
+    motion_info: dict[str, Any] | list[dict[str, Any]] | None,
+    grid_clearance: np.ndarray,
+    w: int,
+) -> tuple[str, str, tuple[int, int] | None] | None:
+    """Apply Moving Threats Twist override for approaching/crossing objects."""
+    m = _select_primary_motion(motion_info)
+    if m is None:
+        return None
+
+    state = str(m.get("motion_state", "static")).strip().lower()
+    if state != "crossing" and m.get("depth_approaching"):
+        state = "approaching"
+    if state not in ("approaching", "crossing"):
+        return None
+
+    cls_name = _normalize_class_name(m.get("class_name", "object"))
+    area_ratio = float(m.get("area_ratio", 1.0))
+    dx_px = float(m.get("dx_px", 0.0))
+    dx_norm = float(m.get("dx_norm", dx_px / max(w, 1)))
+
+    xc_t = m.get("xc_t")
+    xc_t1 = m.get("xc_t1")
+    if xc_t1 is None and isinstance(m.get("bbox_xyxy"), (list, tuple)) and len(m["bbox_xyxy"]) == 4:
+        b = m["bbox_xyxy"]
+        xc_t1 = 0.5 * (float(b[0]) + float(b[2]))
+    if xc_t is None and xc_t1 is not None:
+        xc_t = float(xc_t1) - dx_px
+
+    if state == "approaching":
+        if dx_norm > 0.01:
+            cmd, cell = "Yaw Left", (1, 0)
+        elif dx_norm < -0.01:
+            cmd, cell = "Yaw Right", (1, 2)
+        elif xc_t1 is not None:
+            if float(xc_t1) >= 0.5 * w:
+                cmd, cell = "Yaw Left", (1, 0)
+            else:
+                cmd, cell = "Yaw Right", (1, 2)
+        else:
+            left_clear = float(grid_clearance[1, 0])
+            right_clear = float(grid_clearance[1, 2])
+            cmd, cell = ("Yaw Left", (1, 0)) if left_clear >= right_clear else ("Yaw Right", (1, 2))
+
+        return (
+            cmd,
+            f"{cls_name} approaching fast ({area_ratio:.2f}x); {cmd.lower()} to evade.",
+            cell,
+        )
+
+    # Crossing: Continue if moving out of center; otherwise yaw away from path.
+    half_w = 0.5 * w
+    if xc_t is not None and xc_t1 is not None:
+        moving_out = abs(float(xc_t1) - half_w) > abs(float(xc_t) - half_w)
+    elif xc_t1 is not None:
+        moving_out = (dx_norm > 0 and float(xc_t1) >= half_w) or (dx_norm < 0 and float(xc_t1) <= half_w)
+    else:
+        moving_out = True
+
+    if moving_out:
+        return (
+            "Continue",
+            f"{cls_name} crossing out of center ({dx_px:+.0f}px); continue heading (no braking).",
+            None,
+        )
+
+    if dx_norm >= 0.0:
+        cmd, cell = "Yaw Left", (1, 0)
+    else:
+        cmd, cell = "Yaw Right", (1, 2)
+
+    return (
+        cmd,
+        f"{cls_name} crossing into center ({dx_px:+.0f}px); {cmd.lower()} away from path.",
+        cell,
+    )
+
+
 def plan_maneuver(
     detections: list[dict[str, Any]],
     grid_clearance: np.ndarray,
     risk: str,
     img_shape: tuple[int, ...],
     depth_map: np.ndarray | None = None,
+    motion_info: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, tuple[int, int] | None]:
     """Select one of the 7 flight commands, a 1-line reason, and escape target cell."""
     h, w = int(img_shape[0]), int(img_shape[1])
+
+    motion_override = _moving_threat_override(motion_info, grid_clearance, w)
+    if motion_override is not None:
+        return motion_override
+
     mid_center = float(grid_clearance[1, 1])
     dominant = _find_dominant_hazard(detections, depth_map, h, w)
 
@@ -404,6 +511,7 @@ def analyze_scene(
     detections: list[dict[str, Any]],
     depth_map: np.ndarray | None,
     img_shape: tuple[int, ...],
+    motion_info: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run 3x3 free-space scoring, risk assessment, and 7-command avoidance planning.
 
@@ -412,6 +520,8 @@ def analyze_scene(
             ``class_name``, ``confidence``, and optional ``rel_depth`` / ``distance_m``.
         depth_map: HxW float32 relative inverse-depth map in [0.0, 1.0].
         img_shape: ``(height, width)`` or ``(height, width, channels)`` of the frame.
+        motion_info: Optional Moving Threats Twist motion summary (single dict or
+            list of dicts) from temporal frame-pair matching.
 
     Returns:
         Contract C dictionary with ``grid_clearance``, ``risk``, ``command``,
@@ -421,8 +531,21 @@ def analyze_scene(
 
     grid_clearance = compute_free_space_grid(detections, depth_map, img_shape)
     risk = assess_risk(detections, grid_clearance, img_shape, depth_map=depth_map)
+
+    primary_motion = _select_primary_motion(motion_info)
+    if primary_motion is not None:
+        m_state = str(primary_motion.get("motion_state", "static")).strip().lower()
+        if m_state == "approaching" or primary_motion.get("depth_approaching"):
+            if risk in ("Low", "Medium"):
+                risk = "High"
+
     command, reason, escape_cell = plan_maneuver(
-        detections, grid_clearance, risk, img_shape, depth_map=depth_map
+        detections,
+        grid_clearance,
+        risk,
+        img_shape,
+        depth_map=depth_map,
+        motion_info=motion_info,
     )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)

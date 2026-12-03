@@ -152,3 +152,84 @@ def annotate_distances(
         updated["distance_m"] = dist_m
         annotated.append(updated)
     return annotated
+
+
+def _box_iou(a: Iterable[float], b: Iterable[float]) -> float:
+    ax1, ay1, ax2, ay2 = [float(v) for v in a]
+    bx1, by1, bx2, by2 = [float(v) for v in b]
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def annotate_motion_depth(
+    dets_t: list[dict],
+    dets_t1: list[dict],
+) -> list[dict]:
+    """Match detections across frames t and t+1 to compute ``delta_distance_m``.
+
+    ``delta_distance_m = distance_t1 - distance_t`` (< 0 confirms approach) acts
+    as a secondary depth signal alongside bounding-box ``area_ratio``.
+    """
+    used_t: set[int] = set()
+    annotated: list[dict] = []
+
+    for det1 in dets_t1:
+        updated = dict(det1)
+        d1 = det1.get("distance_m")
+        bbox1 = det1.get("bbox_xyxy")
+        cls1 = str(det1.get("class_name", "")).strip().lower().replace(" ", "_")
+
+        best_idx: int | None = None
+        best_cost = float("inf")
+
+        if bbox1 is not None and len(bbox1) == 4:
+            xc1 = 0.5 * (float(bbox1[0]) + float(bbox1[2]))
+            yc1 = 0.5 * (float(bbox1[1]) + float(bbox1[3]))
+
+            for idx, det0 in enumerate(dets_t):
+                if idx in used_t:
+                    continue
+                cls0 = str(det0.get("class_name", "")).strip().lower().replace(" ", "_")
+                if cls0 != cls1:
+                    continue
+                bbox0 = det0.get("bbox_xyxy")
+                if bbox0 is None or len(bbox0) != 4:
+                    continue
+
+                xc0 = 0.5 * (float(bbox0[0]) + float(bbox0[2]))
+                yc0 = 0.5 * (float(bbox0[1]) + float(bbox0[3]))
+                center_dist = math.hypot(xc1 - xc0, yc1 - yc0)
+                iou = _box_iou(bbox0, bbox1)
+                cost = center_dist - 200.0 * iou
+                if cost < best_cost:
+                    best_cost = cost
+                    best_idx = idx
+
+        delta_m: float | None = None
+        depth_approaching = False
+        if best_idx is not None:
+            used_t.add(best_idx)
+            d0 = dets_t[best_idx].get("distance_m")
+            if (
+                d1 is not None
+                and d0 is not None
+                and np.isfinite(d1)
+                and np.isfinite(d0)
+                and float(d0) > 0.0
+            ):
+                delta_m = round(float(d1) - float(d0), 2)
+                depth_approaching = bool(float(d1) < 0.85 * float(d0) or delta_m < -2.0)
+
+        updated["delta_distance_m"] = delta_m
+        updated["depth_approaching"] = depth_approaching
+        annotated.append(updated)
+
+    return annotated
