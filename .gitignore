@@ -14,3 +14,17 @@ __pycache__/
 runs/
 *.pt
 *.onnx
+
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+models/
+results.csv
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
