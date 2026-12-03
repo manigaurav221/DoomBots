@@ -350,6 +350,7 @@ class ObstacleAvoidancePipeline:
         yolo_weights: Optional[str] = None,
         depth_weights: Optional[str] = None,
         imgsz: int = 640,
+        depth_input_size: int = 392,
         conf_thresh: float = 0.25,
         force_mock: bool = False,
     ) -> None:
@@ -366,7 +367,7 @@ class ObstacleAvoidancePipeline:
                 self.detector = _RealObstacleDetector(
                     weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
                 )
-            except (FileNotFoundError, TypeError, ValueError):
+            except (FileNotFoundError, TypeError, ValueError, RuntimeError):
                 use_real_det = False
                 self.detector = _MockObstacleDetector(
                     weights_path=yolo_weights, imgsz=imgsz, conf_thresh=conf_thresh
@@ -378,14 +379,23 @@ class ObstacleAvoidancePipeline:
 
         if use_real_dep:
             try:
-                self.depth_estimator = _RealDepthEstimator(model_path=depth_weights)
-            except (FileNotFoundError, TypeError, ValueError):
+                self.depth_estimator = _RealDepthEstimator(
+                    model_path=depth_weights, input_size=depth_input_size
+                )
+            except (FileNotFoundError, TypeError, ValueError, RuntimeError):
                 use_real_dep = False
-                self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
+                self.depth_estimator = _MockDepthEstimator(
+                    model_path=depth_weights, input_size=depth_input_size
+                )
         else:
-            self.depth_estimator = _MockDepthEstimator(model_path=depth_weights)
+            self.depth_estimator = _MockDepthEstimator(
+                model_path=depth_weights, input_size=depth_input_size
+            )
+
+        # annotate_distances operates on depth_map + bboxes and requires no ONNX session
+        use_real_dist = (not force_mock) and (_real_annotate_distances is not None)
         self._annotate_distances = (
-            _real_annotate_distances if use_real_dep else _mock_annotate_distances
+            _real_annotate_distances if use_real_dist else _mock_annotate_distances
         )
         self._analyze_scene = _real_analyze_scene if use_real_grid else _mock_analyze_scene
 

@@ -60,11 +60,20 @@ def build_annotated_zip_bytes(annotated_items: list[tuple[str, np.ndarray]]) -> 
     return buf.getvalue()
 
 
+def _resolve_default_weight(candidates: list[str], fallback: str) -> str:
+    """Return the first candidate weights path that exists on disk, or fallback."""
+    for path in candidates:
+        if Path(path).exists():
+            return path
+    return fallback
+
+
 @st.cache_resource(show_spinner="Loading perception & avoidance pipeline...")
 def load_pipeline(
     yolo_weights: str,
     depth_weights: str,
     imgsz: int,
+    depth_input_size: int,
     conf_thresh: float,
     force_mock: bool,
 ) -> ObstacleAvoidancePipeline:
@@ -73,6 +82,7 @@ def load_pipeline(
         yolo_weights=yolo_weights or None,
         depth_weights=depth_weights or None,
         imgsz=imgsz,
+        depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
         force_mock=force_mock,
     )
@@ -179,6 +189,14 @@ def _render_single_image_tab(
 
     _render_grid_and_detections(res)
 
+    with st.expander("Stage Latency Breakdown (ms)", expanded=False):
+        t = res["timings_ms"]
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("Wire Filter", f"{t['preprocess']:.1f} ms")
+        t2.metric("Parallel YOLO + Depth", f"{t['perception_parallel']:.1f} ms")
+        t3.metric("Distance + 3×3 Grid", f"{t['postprocess']:.1f} ms")
+        t4.metric("Total Pipeline", f"{t['total']:.1f} ms")
+
     single_df = build_results_dataframe([res])
     d1, d2 = st.columns(2)
     with d1:
@@ -270,14 +288,40 @@ def _render_batch_zip_tab(
         )
 
     st.subheader("Batch Results Preview (`results.csv`)")
+    s1, s2 = st.columns(2)
+    with s1:
+        st.caption("Risk Distribution")
+        st.dataframe(
+            results_df["risk"].value_counts().rename_axis("Risk").reset_index(name="Frames"),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with s2:
+        st.caption("Command Distribution")
+        st.dataframe(
+            results_df["command"].value_counts().rename_axis("Command").reset_index(name="Frames"),
+            use_container_width=True,
+            hide_index=True,
+        )
     st.dataframe(results_df, use_container_width=True, hide_index=True)
 
     st.subheader("Frame Inspector")
-    filenames = [r["filename"] for r in results]
+    risk_filter = st.selectbox(
+        "Filter by Risk Level",
+        options=["All", "Critical", "High", "Medium", "Low"],
+        index=0,
+    )
+    filtered_indices = [
+        i for i, r in enumerate(results) if risk_filter == "All" or r["risk"] == risk_filter
+    ]
+    if not filtered_indices:
+        st.info(f"No frames matched risk level '{risk_filter}'.")
+        return
+
     selected_idx = st.selectbox(
         "Inspect annotated frame",
-        options=range(len(filenames)),
-        format_func=lambda idx: f"{filenames[idx]} — {results[idx]['risk']} | {results[idx]['command']}",
+        options=filtered_indices,
+        format_func=lambda idx: f"{results[idx]['filename']} — {results[idx]['risk']} | {results[idx]['command']}",
     )
     sel_res = results[selected_idx]
     _, sel_hud = annotated_items[selected_idx]
@@ -298,11 +342,26 @@ def main() -> None:
         "Sub-200ms onboard perception pipeline: Thin-Wire Filter + YOLOv11s/v8s + Depth Anything V2 + 3×3 Free-Space Planner"
     )
 
+    default_yolo = _resolve_default_weight(
+        ["models/yolo_mlh1.onnx", "models/best.onnx", "models/best.pt", "best.pt"],
+        "models/yolo_mlh1.onnx",
+    )
+    default_depth = _resolve_default_weight(
+        ["models/depth_v2_small.onnx"],
+        "models/depth_v2_small.onnx",
+    )
+
     with st.sidebar:
         st.header("Pipeline Configuration")
-        yolo_weights = st.text_input("Detector Weights (.onnx / .pt)", value="models/yolo_mlh1.onnx")
-        depth_weights = st.text_input("Depth Weights (.onnx)", value="models/depth_v2_small.onnx")
+        yolo_weights = st.text_input("Detector Weights (.onnx / .pt)", value=default_yolo)
+        depth_weights = st.text_input("Depth Weights (.onnx)", value=default_depth)
         imgsz = st.selectbox("Detector Input Size", options=[640, 960, 1024], index=0)
+        depth_input_size = st.selectbox(
+            "Depth Input Size (px)",
+            options=[266, 392, 518],
+            index=1,
+            help="266 is fastest on CPU; 392 balances speed & wire edge detail; 518 is full resolution.",
+        )
         conf_thresh = st.slider("Detection Confidence", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
         apply_wire_filter = st.checkbox("Thin-Wire Edge Filter", value=True)
         show_grid = st.checkbox("Show 3×3 Grid Overlay", value=True)
@@ -315,6 +374,7 @@ def main() -> None:
         yolo_weights=resolved_yolo,
         depth_weights=resolved_depth,
         imgsz=imgsz,
+        depth_input_size=depth_input_size,
         conf_thresh=conf_thresh,
         force_mock=force_mock,
     )
