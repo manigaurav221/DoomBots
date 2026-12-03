@@ -160,6 +160,15 @@ def _draw_escape_vector(
         cv2.circle(canvas, (cx, cy), rad, color, thick, cv2.LINE_AA)
         cv2.line(canvas, (cx - rad // 2, cy - rad // 2), (cx + rad // 2, cy + rad // 2), color, thick, cv2.LINE_AA)
         cv2.line(canvas, (cx - rad // 2, cy + rad // 2), (cx + rad // 2, cy - rad // 2), color, thick, cv2.LINE_AA)
+    elif command == "Continue":
+        # Subtle forward-clear chevron above center reticle
+        chev_w = max(10, int(14 * scale))
+        chev_y = cy - max(18, int(24 * scale))
+        pts = np.array(
+            [[cx - chev_w, chev_y + chev_w // 2], [cx, chev_y - chev_w // 2], [cx + chev_w, chev_y + chev_w // 2]],
+            dtype=np.int32,
+        )
+        cv2.polylines(canvas, [pts], isClosed=False, color=HUD_GREEN, thickness=thick, lineType=cv2.LINE_AA)
 
 
 def _draw_detections(
@@ -190,17 +199,19 @@ def _draw_detections(
         label = f"{cls_label} | {dist:.1f}m | {box_risk.upper()}"
         (tw, th), baseline = cv2.getTextSize(label, FONT, fscale, text_thick)
         pad = max(4, int(5 * scale))
+        pill_w = tw + 2 * pad
 
         pill_y2 = y1 if y1 - th - 2 * pad >= 0 else min(h - 1, y1 + th + 2 * pad)
         pill_y1 = max(0, pill_y2 - th - 2 * pad)
-        pill_x2 = min(w - 1, x1 + tw + 2 * pad)
+        pill_x1 = max(0, min(x1, w - 1 - pill_w))
+        pill_x2 = min(w - 1, pill_x1 + pill_w)
 
-        _blend_rect(canvas, (x1, pill_y1), (pill_x2, pill_y2), HUD_DARK_BG, 0.80)
-        cv2.rectangle(canvas, (x1, pill_y1), (pill_x2, pill_y2), color, 1)
+        _blend_rect(canvas, (pill_x1, pill_y1), (pill_x2, pill_y2), HUD_DARK_BG, 0.80)
+        cv2.rectangle(canvas, (pill_x1, pill_y1), (pill_x2, pill_y2), color, 1)
         cv2.putText(
             canvas,
             label,
-            (x1 + pad, pill_y2 - pad - baseline // 2 + 2),
+            (pill_x1 + pad, pill_y2 - pad - baseline // 2 + 2),
             FONT,
             fscale,
             HUD_WHITE,
@@ -222,7 +233,7 @@ def _draw_top_bar_and_ticker(
     """Draw top cockpit telemetry panels and bottom action log ticker."""
     h, w = canvas.shape[:2]
     bar_h = max(36, int(50 * scale))
-    fscale = max(0.42, 0.55 * scale)
+    fscale = max(0.40, 0.55 * scale)
     fthick = max(1, int(1.5 * scale))
     pad = max(8, int(12 * scale))
 
@@ -231,42 +242,56 @@ def _draw_top_bar_and_ticker(
     cv2.line(canvas, (0, bar_h), (w, bar_h), HUD_GREEN, 1)
 
     risk_color = RISK_COLORS_BGR.get(risk, HUD_GREEN)
-    left_txt = f"RISK: {risk.upper()} | OBSTACLES: {num_detections}"
-    cv2.putText(canvas, left_txt, (pad, int(bar_h * 0.66)), FONT, fscale, risk_color, fthick, cv2.LINE_AA)
-
-    cmd_txt = f"COMMAND: {command.upper()}"
-    (cw, _), _ = cv2.getTextSize(cmd_txt, FONT, fscale * 1.08, fthick)
-    cmd_x = max(pad, (w - cw) // 2)
-    cv2.putText(canvas, cmd_txt, (cmd_x, int(bar_h * 0.66)), FONT, fscale * 1.08, HUD_WHITE, fthick, cv2.LINE_AA)
-
+    left_txt = f"RISK: {risk.upper()} | OBS: {num_detections}"
+    cmd_txt = f"CMD: {command.upper()}"
+    right_txt = ""
     if grid_clearance is not None and grid_clearance.shape == (3, 3):
-        top_clr = float(grid_clearance[0, 1])
-        mid_clr = float(grid_clearance[1, 1])
-        right_txt = f"TOP: {top_clr:.0f}% | MID: {mid_clr:.0f}%"
-        (rw, _), _ = cv2.getTextSize(right_txt, FONT, fscale, fthick)
-        cv2.putText(
-            canvas,
-            right_txt,
-            (max(pad, w - rw - pad), int(bar_h * 0.66)),
-            FONT,
-            fscale,
-            HUD_GREEN,
-            fthick,
-            cv2.LINE_AA,
-        )
+        right_txt = f"TOP: {float(grid_clearance[0, 1]):.0f}% | MID: {float(grid_clearance[1, 1]):.0f}%"
 
-    # Bottom action log ticker
+    # Shrink top-bar font if needed so left, center, and right telemetry never overlap
+    bar_fscale = fscale
+    while bar_fscale > 0.30:
+        lw = cv2.getTextSize(left_txt, FONT, bar_fscale, fthick)[0][0]
+        cw = cv2.getTextSize(cmd_txt, FONT, bar_fscale * 1.05, fthick)[0][0]
+        rw = cv2.getTextSize(right_txt, FONT, bar_fscale, fthick)[0][0] if right_txt else 0
+        if lw + cw + rw + 6 * pad <= w:
+            break
+        bar_fscale -= 0.04
+
+    lw = cv2.getTextSize(left_txt, FONT, bar_fscale, fthick)[0][0]
+    cw = cv2.getTextSize(cmd_txt, FONT, bar_fscale * 1.05, fthick)[0][0]
+    rw = cv2.getTextSize(right_txt, FONT, bar_fscale, fthick)[0][0] if right_txt else 0
+    y_text = int(bar_h * 0.66)
+
+    cv2.putText(canvas, left_txt, (pad, y_text), FONT, bar_fscale, risk_color, fthick, cv2.LINE_AA)
+
+    right_x = w - rw - pad if right_txt else w - pad
+    free_start = pad + lw + pad
+    free_end = right_x - pad
+    cmd_x = max(free_start, min((w - cw) // 2, free_end - cw))
+    cv2.putText(canvas, cmd_txt, (cmd_x, y_text), FONT, bar_fscale * 1.05, HUD_WHITE, fthick, cv2.LINE_AA)
+
+    if right_txt:
+        cv2.putText(canvas, right_txt, (max(pad, right_x), y_text), FONT, bar_fscale, HUD_GREEN, fthick, cv2.LINE_AA)
+
+    # Bottom action log ticker (preserve timestamp and Latency suffix; truncate only reason)
     tick_h = max(28, int(36 * scale))
     y_top = h - tick_h
     _blend_rect(canvas, (0, y_top), (w, h), HUD_DARK_BG, 0.82)
     cv2.line(canvas, (0, y_top), (w, y_top), HUD_GREEN, 1)
 
     timestamp = datetime.now().strftime("%H:%M:%S")
-    ticker_fscale = max(0.36, 0.46 * scale)
-    log_msg = f"[ACTION LOG {timestamp}] {reason} | Latency: {latency_ms:.1f}ms"
-    max_chars = max(40, int((w - 2 * pad) / (9.5 * ticker_fscale)))
-    if len(log_msg) > max_chars:
-        log_msg = log_msg[: max_chars - 3] + "..."
+    ticker_fscale = max(0.34, 0.46 * scale)
+    prefix = f"[ACTION LOG {timestamp}] "
+    suffix = f" | Latency: {latency_ms:.1f}ms"
+    avail_w = max(80, w - 2 * pad)
+
+    reason_txt = reason.strip()
+    log_msg = f"{prefix}{reason_txt}{suffix}"
+    if cv2.getTextSize(log_msg, FONT, ticker_fscale, 1)[0][0] > avail_w:
+        while reason_txt and cv2.getTextSize(f"{prefix}{reason_txt}...{suffix}", FONT, ticker_fscale, 1)[0][0] > avail_w:
+            reason_txt = reason_txt[:-1]
+        log_msg = f"{prefix}{reason_txt}...{suffix}" if reason_txt else f"{prefix.strip()}{suffix}"
 
     cv2.putText(
         canvas,

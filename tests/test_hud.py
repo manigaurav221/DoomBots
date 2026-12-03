@@ -56,6 +56,27 @@ def test_hud_render_and_latency() -> None:
         out_sq = draw_cockpit_hud(img_sq, edge_dets, edge_scene, latency_ms=112.4, show_grid=True)
         assert out_sq.shape == img_sq.shape
 
+        # 3. Narrow frame + right-edge bbox + Continue chevron + long reason truncation
+        img_narrow = np.full((480, 640, 3), 180, dtype=np.uint8)
+        narrow_dets = [
+            {
+                "class_id": 4,
+                "class_name": "drone",
+                "confidence": 0.77,
+                "bbox_xyxy": [590, 110, 635, 165],
+                "distance_m": 95.0,
+            }
+        ]
+        narrow_scene = {
+            "grid_clearance": np.full((3, 3), 99.0, dtype=np.float32),
+            "risk": "Low",
+            "command": "Continue",
+            "reason": "Forward airspace clear despite a distant drone near the far right edge of frame " * 3,
+            "escape_target_cell": None,
+        }
+        out_narrow = draw_cockpit_hud(img_narrow, narrow_dets, narrow_scene, latency_ms=42.5, show_grid=True)
+        assert out_narrow.shape == img_narrow.shape
+
         print(f"HUD tests PASSED | avg_hud_ms_720p={avg_hud_ms:.2f}ms")
     finally:
         pipe.close()
