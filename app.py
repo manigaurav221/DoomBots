@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import time
 from typing import Any
+import urllib.request
 import zipfile
 
 import cv2
@@ -132,6 +133,23 @@ def _resolve_default_weight(candidates: list[str], fallback: str) -> str:
         if Path(path).exists():
             return path
     return fallback
+
+
+HF_MODEL_URLS: dict[str, str] = {
+    "yolo_mlh1.onnx": "https://huggingface.co/spaces/GMTog/DoomBots/resolve/main/models/yolo_mlh1.onnx",
+    "depth_v2_small.onnx": "https://huggingface.co/spaces/GMTog/DoomBots/resolve/main/models/depth_v2_small.onnx",
+}
+
+
+def _ensure_model_weights(weights_path: str) -> None:
+    """Download ONNX weights from Hugging Face storage if missing locally (e.g. cloud deploy)."""
+    p = Path(weights_path)
+    if p.exists() or p.name not in HF_MODEL_URLS:
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    url = HF_MODEL_URLS[p.name]
+    with st.spinner(f"Downloading {p.name} for first-time startup..."):
+        urllib.request.urlretrieve(url, str(p))
 
 
 @st.cache_resource(show_spinner="Loading perception & avoidance pipeline...")
@@ -897,6 +915,13 @@ def main() -> None:
         conf_thresh = st.slider("Detection Confidence", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
         apply_wire_filter = st.checkbox("Thin-Wire Edge Filter", value=True)
         show_grid = st.checkbox("Show 3×3 Grid Overlay", value=True)
+
+    for wpath in (yolo_weights, depth_weights):
+        if wpath:
+            try:
+                _ensure_model_weights(wpath)
+            except Exception as exc:
+                st.warning(f"Auto-download failed for `{wpath}`: {exc}")
 
     missing_weights = [p for p in (yolo_weights, depth_weights) if not p or not Path(p).exists()]
     if missing_weights:
